@@ -488,36 +488,50 @@ Logic:
 
 ## Implementation Phases
 
-### Phase 1 — Project Setup
+UI is built first against mock data. The data shape of mock responses must match the real API
+contract exactly, so wiring in real data in Phase 4 is a drop-in replacement with no UI changes.
+
+### Phase 1 — Project Setup (UI only)
 1. `npx create-next-app@latest . --typescript --tailwind --app`
-2. Install: `drizzle-orm`, `drizzle-kit`, `postgres`, `tsx`, `shadcn/ui`, `recharts`
-3. Drizzle config pointing to Supabase Postgres URL
-4. Write schema + run initial migration
-5. Set up `.env.local`: `DATABASE_URL`, `FMP_API_KEY`
+2. Install: `shadcn/ui`, `recharts`, `tsx`
+3. No database, no ORM, no API keys yet
+4. Create `src/lib/mock-data.ts` with typed mock responses matching the final API shape
 
-### Phase 2 — Ingestion
-6. `fmp-client.ts`: profile endpoint + historical prices + batch quotes
-7. `edgar-client.ts`: XBRL company facts parser with concept priority mapping
-8. `seed-universe.ts`: S&P 500 from FMP + S&P 400/600 from static CSVs
-9. `seed-fundamentals.ts`: EDGAR → income, balance sheet, cash flow tables
-10. `seed-prices.ts`: 250 tickers/day from FMP historical endpoint (6-day process)
+### Phase 2 — UI with Mock Data
+Build all four views to completion. Do not proceed to Phase 3 until the UX is done and reviewed.
 
-### Phase 3 — Factor Engine
-11. `definitions.ts`, `ttm.ts`, `raw-metrics.ts`, `peers.ts`, `normalize.ts`, `scores.ts`
-12. Run `compute-scores.ts`, inspect results in Supabase dashboard
-13. Spot-check AAPL (low value, high quality), JPM (zero FH completeness), MSFT (high stability)
+5. **Landing page** (`/`): search bar with autocomplete against mock securities list, results grid
+6. **Stock detail page** (`/equity/[ticker]`):
+   - Company header (name, ticker, sector, peer group label)
+   - Radar chart across five factors
+   - Factor score bars with completeness indicators
+   - Expandable sub-metric breakdown table (raw value, peer median, percentile)
+   - Valuation narrative text (rendered from mock narrative strings)
+7. **Peer comparison page** (`/compare?tickers=...`):
+   - Overlaid radar chart for 2–4 companies
+   - Side-by-side factor score grid
+   - Sub-metric comparison table (rows = metrics, columns = companies)
+8. Polish: loading states, empty states, data quality warnings (completeness < 0.5),
+   peer group disclosure ("Compared against N Large-Cap Technology companies")
 
-### Phase 4 — API Layer
-14. Search, equity detail, screener, peer-groups routes
-15. Test with curl / REST client before touching frontend
+### Phase 3 — Database + Ingestion
+Only begin after Phase 2 UI is complete and reviewed.
 
-### Phase 5 — Frontend
-16. Stock detail page with radar chart + factor score bars + sub-metric breakdown
-17. Valuation narrative component
-18. Search / landing page with autocomplete
-19. Peer comparison page
+9. Install: `drizzle-orm`, `drizzle-kit`, `postgres`
+10. Write schema (`src/lib/db/schema.ts`) + run initial migration against Supabase
+11. `fmp-client.ts`: profile + historical prices + batch quote endpoints
+12. `edgar-client.ts`: XBRL company facts parser with concept priority mapping
+13. `seed-universe.ts`: S&P 500 from FMP + S&P 400/600 from static CSVs
+14. `seed-fundamentals.ts`: EDGAR → income, balance sheet, cash flow tables
+15. `seed-prices.ts`: 250 tickers/day from FMP historical endpoint (6-day process)
 
-### Phase 6 — Daily Automation
+### Phase 4 — Factor Engine + API
+16. `definitions.ts`, `ttm.ts`, `raw-metrics.ts`, `peers.ts`, `normalize.ts`, `scores.ts`, `narrative.ts`
+17. Run `compute-scores.ts`, inspect in Supabase dashboard; spot-check AAPL, JPM, MSFT
+18. Implement API routes: search, equity detail, screener, peer-groups
+19. Replace mock data imports in UI with real API calls — no UI changes should be needed
+
+### Phase 5 — Daily Automation
 20. `refresh-prices.ts` + `compute-scores.ts` as daily cron (Vercel Cron if hosted on Vercel)
 
 ---
