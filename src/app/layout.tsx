@@ -1,0 +1,28 @@
+import type { Metadata } from "next";
+import { Hanken_Grotesk } from "next/font/google";
+import "./globals.css";
+
+const hanken = Hanken_Grotesk({
+  variable: "--font-hanken",
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700", "800"],
+  display: "swap",
+});
+
+export const metadata: Metadata = {
+  title: "Prolepsy — Equity Research",
+  description:
+    "Compare US equities against their sector peers across value, quality, growth, momentum, and financial health.",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="en" className={`${hanken.variable} h-full antialiased`}>
+      <body className="min-h-full">{children}</body>
+    </html>
+  );
+}
