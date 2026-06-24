@@ -548,3 +548,26 @@ Only begin after Phase 2 UI is complete and reviewed.
 | Any sector with thin peer group | `peer_n` in factor_scores shows sector-all fallback was used |
 | Score symmetry | Mean score across each peer group ≈ 50 (percentile rank property) |
 | Narrative output for AAPL value | Mentions P/E and EV/EBITDA as primary drivers with specific values |
+
+---
+
+## Design Context
+
+Two root files define the design system. **Read both before building or changing any UI.** They are
+established and reviewed; treat them as the source of truth for look, feel, and strategic intent.
+
+- **`PRODUCT.md`** — strategic layer. Register: **product**. Personality: **credible, approachable,
+  fast**. Anti-references: generic SaaS template, crypto/neon hype. Five principles: comparison-not-
+  prediction, credible-by-transparency, fast-to-first-understanding, honest-precision, respect-the-
+  domain-and-reader. Accessibility target: **WCAG 2.1 AA**.
+- **`DESIGN.md`** — visual layer (Stitch format, currently a `<!-- SEED -->`; re-run
+  `/impeccable document` after first UI to capture real tokens). North Star: *"The Daylight
+  Instrument"* — pure-white surface, single **indigo** accent (hue ~230), near-monochrome UI with
+  saturated color reserved for data viz. **Five fixed factor hues:** Value=teal, Quality=blue,
+  Growth=green, Momentum=amber, Financial Health=violet — always paired with label + value, color-
+  blind-checked. Single sans, hierarchy by weight, **tabular numerals** for all figures. Flat at
+  rest; responsive motion with reduced-motion fallbacks.
+
+Design work uses the **impeccable** skill (`/impeccable craft|shape|critique|audit|polish ...`).
+The radar chart is the centerpiece component; the factor color language is learned once and read
+everywhere.
