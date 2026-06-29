@@ -1,10 +1,12 @@
-// Minimal index linking to the detail pages. The real landing page is a later phase.
 import Link from "next/link";
 import TopBar from "@/components/TopBar";
-import { listEquities } from "@/lib/mock-data";
+import { searchEquities } from "@/lib/equity-data";
 
-export default function HomePage() {
-  const equities = listEquities();
+export const dynamic = "force-dynamic";
+
+export default async function HomePage() {
+  // Show the first 20 active tickers alphabetically (empty query = alphabetical)
+  const equities = await searchEquities("", 20);
 
   return (
     <div className="min-h-full bg-surface">
@@ -20,7 +22,7 @@ export default function HomePage() {
         </p>
 
         <h2 className="mt-12 text-[13px] font-semibold uppercase tracking-wide text-ink-muted">
-          Sample companies
+          Companies
         </h2>
         <ul className="mt-3 divide-y divide-line overflow-hidden rounded-[14px] border border-line">
           {equities.map((e) => (

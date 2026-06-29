@@ -5,13 +5,11 @@ import EquityHeader from "@/components/EquityHeader";
 import PriceChart from "@/components/PriceChart";
 import FactorRadar from "@/components/FactorRadar";
 import FactorPanel from "@/components/FactorPanel";
-import { getEquity, MOCK_TICKERS } from "@/lib/mock-data";
+import { getEquityDetail } from "@/lib/equity-data";
 import { FACTOR_ORDER } from "@/lib/factors";
 import { formatDate } from "@/lib/format";
 
-export function generateStaticParams() {
-  return MOCK_TICKERS.map((ticker) => ({ ticker }));
-}
+export const dynamic = "force-dynamic"; // always fetch fresh data; no static pre-render
 
 export async function generateMetadata({
   params,
@@ -19,7 +17,7 @@ export async function generateMetadata({
   params: Promise<{ ticker: string }>;
 }): Promise<Metadata> {
   const { ticker } = await params;
-  const equity = getEquity(ticker);
+  const equity = await getEquityDetail(ticker);
   if (!equity) return { title: "Not found — Prolepsy" };
   return {
     title: `${equity.ticker} ${equity.name} — Prolepsy`,
@@ -33,7 +31,7 @@ export default async function EquityPage({
   params: Promise<{ ticker: string }>;
 }) {
   const { ticker } = await params;
-  const equity = getEquity(ticker);
+  const equity = await getEquityDetail(ticker);
   if (!equity) notFound();
 
   return (

@@ -59,7 +59,7 @@ export default function FactorRadar({ factors, size = 360 }: FactorRadarProps) {
 
   const ariaSummary = FACTOR_ORDER.map((key) => {
     const f = factors[key];
-    return `${f.label} ${f.score === null ? "not scored" : f.score + " of 100"}`;
+    return `${f.label} ${f.score === null ? "not scored" : Math.round(f.score) + " of 100"}`;
   }).join("; ");
 
   return (
@@ -144,7 +144,7 @@ export default function FactorRadar({ factors, size = 360 }: FactorRadarProps) {
                       fill={isNA ? "var(--ink-muted)" : "var(--ink-strong)"}
                       className="tnum"
                     >
-                      {isNA ? "N/A" : f.score}
+                      {isNA ? "N/A" : Math.round(f.score!)}
                     </text>
                   </>
                 );
@@ -192,7 +192,7 @@ export default function FactorRadar({ factors, size = 360 }: FactorRadarProps) {
                 onBlur={() => setActive(null)}
                 tabIndex={0}
                 role="button"
-                aria-label={`${meta.label}: ${p.score} of 100`}
+                aria-label={`${meta.label}: ${Math.round(p.score)} of 100`}
               >
                 {/* Larger transparent hit area for hover/focus */}
                 <circle cx={p.x} cy={p.y} r={14} fill="transparent" />

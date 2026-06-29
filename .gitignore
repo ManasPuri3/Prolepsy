@@ -35,3 +35,14 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 .gstack/
+
+# static universe CSVs — download fresh from iShares (see data/README.md)
+data/sp500.csv
+data/sp400.csv
+data/sp600.csv
+
+# Tiingo rate-limit state (written by seed-prices.ts, not for version control)
+.tiingo-state.json
+
+# Claude Code conversation export transcripts
+*.txt

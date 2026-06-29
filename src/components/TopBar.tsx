@@ -1,4 +1,5 @@
 import Link from "next/link";
+import SearchInput from "./SearchInput";
 
 function Mark() {
   // Small pentagon echoing the factor radar.
@@ -24,16 +25,7 @@ export default function TopBar() {
             Prolepsy
           </span>
         </Link>
-        <Link
-          href="/"
-          className="flex items-center gap-2 rounded-full border border-line bg-surface-2 px-3 py-1.5 text-[13px] text-ink-muted transition-colors hover:border-line-strong hover:text-ink-soft"
-        >
-          <svg viewBox="0 0 16 16" className="size-3.5" aria-hidden>
-            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
-            <path d="M10.5 10.5L14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          </svg>
-          Search a company
-        </Link>
+        <SearchInput />
       </div>
     </div>
   );

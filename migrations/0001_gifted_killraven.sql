@@ -1,0 +1,1 @@
+ALTER TABLE "securities" DROP COLUMN "profile_updated_at";

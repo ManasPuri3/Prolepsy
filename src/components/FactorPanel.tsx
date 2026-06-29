@@ -81,7 +81,7 @@ export default function FactorPanel({
                 className="tnum text-2xl font-bold leading-none text-ink-strong"
                 data-numeric
               >
-                {factor.score}
+                {Math.round(factor.score!)}
               </span>
               <span className="text-[11px] text-ink-muted"> /100</span>
             </span>
@@ -168,7 +168,7 @@ export default function FactorPanel({
                             className="tnum w-7 shrink-0 text-right text-[12px] text-ink-soft"
                             data-numeric
                           >
-                            {s.percentile}
+                            {Math.round(s.percentile)}
                           </span>
                         </div>
                       ) : (
