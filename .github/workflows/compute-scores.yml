@@ -1,0 +1,36 @@
+name: Daily factor score computation
+
+# Runs scripts/compute-scores.ts on a schedule against the production database.
+# This is the only daily-maintenance job the app needs — it fetches price history
+# from Yahoo Finance for every active ticker, recomputes factor scores, and writes
+# a daily price snapshot. See CLAUDE.md "Market Data Architecture" for context.
+
+on:
+  schedule:
+    # 21:30 UTC ≈ 4:30–5:30 PM ET (after US market close), daily. Adjust as needed —
+    # Yahoo Finance has no rate limit forcing a specific time of day.
+    - cron: "30 21 * * *"
+  workflow_dispatch: {} # allows manual "Run workflow" from the Actions tab
+
+concurrency:
+  # scripts/lock.ts's file lock doesn't help here — each run gets a fresh VM/filesystem.
+  # This is the real guard against an overlapping manual + scheduled run.
+  group: compute-scores
+  cancel-in-progress: false
+
+jobs:
+  compute-scores:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - run: npm ci
+
+      - run: npx tsx scripts/compute-scores.ts
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}

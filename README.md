@@ -164,9 +164,14 @@ Set these environment variables in the Vercel dashboard:
 
 No market-data API key is required — Yahoo Finance needs none.
 
-**`scripts/compute-scores.ts` does not run on Vercel by itself.** Vercel only executes code in
-response to HTTP requests (or on a Vercel Cron schedule hitting a route); it does not run
-standalone Node scripts the way `npx tsx` does locally. Before relying on this in production,
-wire the batch job to a scheduled Vercel Cron job calling an API route, or run it from an
-external scheduler (GitHub Actions, a small VM, etc.) against the same `DATABASE_URL`. See the
-project's `CLAUDE.md` for the planned approach.
+### Daily batch (`compute-scores.ts`)
+
+Vercel only executes code in response to HTTP requests (or a Cron-triggered route) — it does
+not run standalone Node scripts the way `npx tsx` does locally. The daily batch runs instead
+via a scheduled **GitHub Actions workflow** (`.github/workflows/compute-scores.yml`), which
+checks out the repo and runs `npx tsx scripts/compute-scores.ts` against production on a cron
+schedule (default 21:30 UTC daily — adjust in the workflow file). It needs a `DATABASE_URL`
+repository secret (Settings → Secrets and variables → Actions); use the **direct** connection
+URL here, not the pooler — this is a single sequential script run, not concurrent serverless
+invocations, so it doesn't need pooling. You can also trigger it on demand from the Actions tab
+("Run workflow").

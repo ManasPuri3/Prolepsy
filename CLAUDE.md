@@ -585,10 +585,13 @@ Only begin after Phase 2 UI is complete and reviewed.
 19. Replace mock data imports in UI with real API calls — no UI changes should be needed
 
 ### Phase 5 — Daily Automation
-20. `compute-scores.ts` as the sole daily cron (Vercel Cron if hosted on Vercel) — fetches
-    Yahoo Finance directly, no separate price-refresh step. **Not yet wired to a Vercel Cron
-    route as of the Yahoo Finance migration** — currently run manually (`npx tsx
-    scripts/compute-scores.ts`); needed before relying on it in production.
+20. `compute-scores.ts` runs on a schedule via **GitHub Actions**
+    (`.github/workflows/compute-scores.yml`), not Vercel Cron — Vercel only runs code on
+    HTTP requests, not standalone scripts, and the batch's ~78s+ runtime over the full
+    universe doesn't comfortably fit a typical serverless function's duration limit. The
+    workflow checks out the repo and runs `npx tsx scripts/compute-scores.ts` against
+    production via a `DATABASE_URL` repository secret. Default schedule: 21:30 UTC daily;
+    also triggerable on demand from the Actions tab.
 
 ---
 
