@@ -5,7 +5,7 @@
  * All functions require a server context — never import in client components.
  */
 
-import { and, desc, eq, gte, ilike, or } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, or } from "drizzle-orm";
 import { db } from "@/lib/db/client";
 import { securities, prices, factorScores } from "@/lib/db/schema";
 import {
@@ -304,6 +304,22 @@ export interface ScreenerResult {
   total:     number;
 }
 
+// ---------------------------------------------------------------------------
+// Market Rankings
+// ---------------------------------------------------------------------------
+
+export interface RankingEntry {
+  ticker:         string;
+  name:           string;
+  compositeScore: number;  // mean of non-null factor scores (0–100)
+}
+
+export interface MarketRankings {
+  top:    RankingEntry[];  // top n by composite score, descending
+  bottom: RankingEntry[];  // bottom n by composite score, ascending (lowest first)
+  asOf:   string;          // ISO date the scores were computed
+}
+
 /** Paginated screener — returns companies with their latest factor scores. */
 export async function getScreener(params: {
   sector?:  string;
@@ -403,4 +419,63 @@ export async function getScreener(params: {
   const companies = entries.slice(offset, offset + pageSize);
 
   return { companies, page, pageSize, total };
+}
+
+/**
+ * Returns the top-n and bottom-n companies by composite score (equal-weighted
+ * mean of all available factor scores). Computation is server-side only.
+ */
+export async function getMarketRankings(n = 10): Promise<MarketRankings> {
+  // Latest computed date
+  const [latestRow] = await db
+    .select({ computedDate: factorScores.computedDate })
+    .from(factorScores)
+    .orderBy(desc(factorScores.computedDate))
+    .limit(1);
+
+  const asOf = latestRow?.computedDate ?? new Date().toISOString().slice(0, 10);
+
+  // All factor scores for that date (only need ticker + score)
+  const scoreRows = await db
+    .select({ ticker: factorScores.ticker, score: factorScores.score })
+    .from(factorScores)
+    .where(eq(factorScores.computedDate, asOf));
+
+  // Aggregate per ticker: sum non-null scores, count contributors
+  const agg = new Map<string, { sum: number; count: number }>();
+  for (const row of scoreRows) {
+    if (!row.ticker || row.score == null) continue;
+    const cur = agg.get(row.ticker) ?? { sum: 0, count: 0 };
+    cur.sum   += row.score;
+    cur.count += 1;
+    agg.set(row.ticker, cur);
+  }
+
+  // Build ranked list sorted descending by composite score
+  const ranked = [...agg.entries()]
+    .filter(([, { count }]) => count >= 4)
+    .map(([ticker, { sum, count }]) => ({ ticker, compositeScore: sum / count }))
+    .sort((a, b) => b.compositeScore - a.compositeScore);
+
+  if (ranked.length === 0) return { top: [], bottom: [], asOf };
+
+  const topN    = ranked.slice(0, n);
+  // Bottom n: last n entries of the desc-sorted array, reversed to ascending order
+  const bottomN = ranked.slice(-n).reverse();
+
+  // Fetch names for the tickers we need
+  const neededTickers = [...new Set([...topN, ...bottomN].map((r) => r.ticker))];
+  const nameRows = await db
+    .select({ ticker: securities.ticker, name: securities.name })
+    .from(securities)
+    .where(inArray(securities.ticker, neededTickers));
+  const nameMap = new Map(nameRows.map((r) => [r.ticker, r.name]));
+
+  const toEntry = ({ ticker, compositeScore }: { ticker: string; compositeScore: number }): RankingEntry => ({
+    ticker,
+    name:           nameMap.get(ticker) ?? ticker,
+    compositeScore,
+  });
+
+  return { top: topN.map(toEntry), bottom: bottomN.map(toEntry), asOf };
 }

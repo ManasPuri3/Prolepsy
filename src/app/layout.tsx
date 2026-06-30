@@ -12,7 +12,7 @@ const hanken = Hanken_Grotesk({
 export const metadata: Metadata = {
   title: "Prolepsy — Equity Research",
   description:
-    "Compare US equities against their sector peers across value, quality, growth, momentum, and financial health.",
+    "Quantitative research for long-term value investors. S&P 1500 stocks scored as sector-peer percentiles across value, quality, growth, momentum, and financial health.",
 };
 
 export default function RootLayout({
