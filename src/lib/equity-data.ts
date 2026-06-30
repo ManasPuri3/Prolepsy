@@ -6,6 +6,7 @@
  */
 
 import { and, desc, eq, gte, ilike, inArray, or } from "drizzle-orm";
+import { getLivePrice } from "@/lib/live-price";
 import { db } from "@/lib/db/client";
 import { securities, prices, factorScores } from "@/lib/db/schema";
 import {
@@ -185,22 +186,32 @@ export async function getEquityDetail(ticker: string): Promise<EquityDetail | nu
     memberCount: anyRow?.peerN ?? 0,
   };
 
-  // Recent price data (last ~13 months for sparkline + 1-day change)
-  const priceRows = await db
-    .select({ date: prices.date, close: prices.close })
-    .from(prices)
-    .where(and(
-      eq(prices.ticker, tickerUp),
-      gte(prices.date, new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10)),
-    ))
-    .orderBy(desc(prices.date))
-    .limit(270);
+  // Historical prices (DB) and live quote (Finnhub) fetched in parallel.
+  // DB rows drive sparkline + momentum factor inputs; Finnhub drives the
+  // displayed current price and day change. On any Finnhub failure, liveQuote
+  // is null and we fall back to the latest DB close.
+  const [priceRows, liveQuote] = await Promise.all([
+    db
+      .select({ date: prices.date, close: prices.close })
+      .from(prices)
+      .where(and(
+        eq(prices.ticker, tickerUp),
+        gte(prices.date, new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10)),
+      ))
+      .orderBy(desc(prices.date))
+      .limit(270),
+    getLivePrice(tickerUp),
+  ]);
 
-  const latestClose = priceRows[0]?.close ?? null;
-  const prevClose   = priceRows[1]?.close ?? null;
-  const priceChangePct =
-    latestClose != null && prevClose != null && prevClose !== 0
-      ? ((latestClose - prevClose) / prevClose) * 100
+  const dbLatestClose = priceRows[0]?.close ?? null;
+  const dbPrevClose   = priceRows[1]?.close ?? null;
+
+  // Live values take priority; graceful fallback to DB on Finnhub failure
+  const currentPrice = liveQuote?.price ?? dbLatestClose ?? 0;
+  const priceChangePct = liveQuote
+    ? liveQuote.changePct
+    : dbLatestClose != null && dbPrevClose != null && dbPrevClose !== 0
+      ? ((dbLatestClose - dbPrevClose) / dbPrevClose) * 100
       : 0;
 
   // ~52 weekly data points for header sparkline (every 5th daily, reversed oldest-first)
@@ -211,7 +222,7 @@ export async function getEquityDetail(ticker: string): Promise<EquityDetail | nu
     .reverse();
 
   const sharesOut  = sec.sharesOutstanding ?? null;
-  const marketCap  = latestClose != null && sharesOut != null ? latestClose * sharesOut : 0;
+  const marketCap  = currentPrice && sharesOut ? currentPrice * sharesOut : 0;
 
   return {
     ticker:         tickerUp,
@@ -219,7 +230,7 @@ export async function getEquityDetail(ticker: string): Promise<EquityDetail | nu
     exchange:       sec.exchange ?? "",
     gicsSector:     sec.gicsSector ?? "",
     sizeBucket:     (sec.sizeBucket ?? "large") as SizeBucket,
-    price:          latestClose ?? 0,
+    price:          currentPrice,
     priceChangePct,
     priceSeries:    sparkline,
     marketCap,
