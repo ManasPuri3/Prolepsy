@@ -159,10 +159,18 @@ Set these environment variables in the Vercel dashboard:
 
 | Variable | Required at runtime | Notes |
 |---|---|---|
-| `DATABASE_URL` | Yes | Use the transaction pooler URL (port 6543) |
+| `DATABASE_URL` | Yes | Use the transaction pooler URL (port 6543) — see note below |
 | `EDGAR_USER_AGENT` | For fundamentals ingestion only | Not needed by the Next.js app itself |
 
 No market-data API key is required — Yahoo Finance needs none.
+
+**Use the pooler URL, not the direct connection.** Supabase's direct-connection hostname
+(`db.<project-ref>.supabase.co:5432`) can be **IPv6-only** depending on your project — confirmed
+on this project (no IPv4 A record). Most serverless/CI runners (Vercel functions, GitHub Actions)
+don't have reliable outbound IPv6 and will fail with `ENETUNREACH`. The transaction pooler
+(`aws-0-<region>.pooler.supabase.com:6543`, found in Supabase Dashboard → Connect → Connection
+string → "Transaction pooler") is IPv4-compatible and works everywhere. The direct connection is
+fine for local dev (works from this machine) but should not be assumed to work elsewhere.
 
 ### Daily batch (`compute-scores.ts`)
 
@@ -171,7 +179,6 @@ not run standalone Node scripts the way `npx tsx` does locally. The daily batch 
 via a scheduled **GitHub Actions workflow** (`.github/workflows/compute-scores.yml`), which
 checks out the repo and runs `npx tsx scripts/compute-scores.ts` against production on a cron
 schedule (default 21:30 UTC daily — adjust in the workflow file). It needs a `DATABASE_URL`
-repository secret (Settings → Secrets and variables → Actions); use the **direct** connection
-URL here, not the pooler — this is a single sequential script run, not concurrent serverless
-invocations, so it doesn't need pooling. You can also trigger it on demand from the Actions tab
-("Run workflow").
+repository secret (Settings → Secrets and variables → Actions) set to the **pooler** URL, for
+the same IPv6 reason as above — GitHub Actions runners hit `ENETUNREACH` against the direct
+connection. You can also trigger it on demand from the Actions tab ("Run workflow").

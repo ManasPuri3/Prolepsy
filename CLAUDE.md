@@ -587,11 +587,17 @@ Only begin after Phase 2 UI is complete and reviewed.
 ### Phase 5 — Daily Automation
 20. `compute-scores.ts` runs on a schedule via **GitHub Actions**
     (`.github/workflows/compute-scores.yml`), not Vercel Cron — Vercel only runs code on
-    HTTP requests, not standalone scripts, and the batch's ~78s+ runtime over the full
+    HTTP requests, not standalone scripts, and the batch's ~40–80s runtime over the full
     universe doesn't comfortably fit a typical serverless function's duration limit. The
     workflow checks out the repo and runs `npx tsx scripts/compute-scores.ts` against
     production via a `DATABASE_URL` repository secret. Default schedule: 21:30 UTC daily;
     also triggerable on demand from the Actions tab.
+    **`DATABASE_URL` must be the Supabase transaction-pooler URL (port 6543), not the
+    direct connection (5432)** — this project's direct-connection hostname is IPv6-only,
+    which GitHub Actions runners (and most serverless platforms, including Vercel) can't
+    reach, failing with `ENETUNREACH`. Confirmed by hitting this exact failure and fixing
+    it by switching the secret to the pooler URL. The direct connection remains fine for
+    local dev.
 
 ---
 
