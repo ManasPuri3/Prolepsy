@@ -37,7 +37,10 @@ These are reasonable future features. They are not what makes the product valuab
 | Charts | Recharts or Visx | Radar chart, bar charts for factor scores |
 
 **FMP API constraint:** Free tier = 250 requests/day. Fundamentals route around this via
-SEC EDGAR (no daily limit). FMP handles profiles, GICS classification, and batch daily quotes.
+SEC EDGAR (no daily limit). FMP handles profiles and GICS classification only (one-time, at
+universe seed). **Live prices and historical price data come from Yahoo Finance** (`yahoo-finance2`,
+no API key) — see "Market Data Architecture" below. This is a deviation from FMP/Tiingo/Finnhub
+approaches tried earlier in the project; Yahoo Finance is now the single price/quote provider.
 
 ---
 
@@ -74,17 +77,16 @@ prolepsy/
 │   │   │   ├── scores.ts                  # Factor score aggregation + completeness
 │   │   │   └── narrative.ts               # Rule-based valuation explanation text
 │   │   └── ingestion/
-│   │       ├── fmp-client.ts
+│   │       ├── fmp-client.ts                  # universe seed only (profiles, GICS)
 │   │       ├── edgar-client.ts
 │   │       └── universe.ts
+│   ├── yahoo-finance.ts                       # single interface for all market data
 │   └── types/index.ts
 ├── scripts/
 │   ├── seed-universe.ts
 │   ├── seed-fundamentals.ts
-│   ├── seed-prices.ts
-│   ├── refresh-prices.ts
-│   ├── refresh-fundamentals.ts
-│   └── compute-scores.ts
+│   ├── compute-scores.ts                      # daily batch: Yahoo Finance → factor_scores + price snapshot
+│   └── lock.ts                                # generic job lock, used by compute-scores.ts
 ├── migrations/
 ├── drizzle.config.ts
 └── .env.local
@@ -277,8 +279,12 @@ export const FACTOR_DEFINITIONS = {
   },
   momentum: {
     label: 'Momentum',
-    defaultMetrics: ['return_12_1', 'return_1m', 'return_12_1_vs_sector'],
+    // 4-signal weighted model — the only factor with non-equal metric weights.
+    // All-or-nothing: null unless 253+ daily price points are available (a full
+    // trailing 252-trading-day window). No partial computation.
+    defaultMetrics: ['return_12_1', 'return_3_1', 'momentum_risk_adjusted', 'trend_consistency'],
     sectorOverrides: {},
+    weights: { return_12_1: 0.40, return_3_1: 0.20, momentum_risk_adjusted: 0.20, trend_consistency: 0.20 },
   },
   financial_health: {
     label: 'Financial Health',
@@ -307,9 +313,10 @@ export const METRIC_DEFINITIONS = {
   eps_growth_yoy:        { label: 'EPS Growth (YoY)',      betterIs: 'higher', excludeIfNonPositive: [] },
   fcf_growth_yoy:        { label: 'FCF Growth (YoY)',      betterIs: 'higher', excludeIfNonPositive: [] },
   revenue_cagr_3yr:      { label: 'Revenue CAGR (3yr)',    betterIs: 'higher', excludeIfNonPositive: [] },
-  return_12_1:           { label: '12-1 Mo Return',        betterIs: 'higher', excludeIfNonPositive: [] },
-  return_1m:             { label: '1-Month Return',        betterIs: 'higher', excludeIfNonPositive: [] },
-  return_12_1_vs_sector: { label: 'Sector-Relative Mo.',   betterIs: 'higher', excludeIfNonPositive: [] },
+  return_12_1:            { label: '12-1 Mo Return',        betterIs: 'higher', excludeIfNonPositive: [] },
+  return_3_1:              { label: '3-1 Mo Return',         betterIs: 'higher', excludeIfNonPositive: [] },
+  momentum_risk_adjusted:  { label: 'Risk-Adj. Momentum',    betterIs: 'higher', excludeIfNonPositive: [] },
+  trend_consistency:       { label: 'Trend Consistency',     betterIs: 'higher', excludeIfNonPositive: [] },
   net_debt_ebitda:       { label: 'Net Debt / EBITDA',     betterIs: 'lower',  excludeIfNonPositive: ['ebitda_ttm'] },
   interest_coverage:     { label: 'Interest Coverage',     betterIs: 'higher', excludeIfNonPositive: ['interest_expense_ttm'] },
   current_ratio:         { label: 'Current Ratio',         betterIs: 'higher', excludeIfNonPositive: ['current_liabilities'] },
@@ -321,18 +328,43 @@ export type MetricKey = keyof typeof METRIC_DEFINITIONS;
 
 ---
 
-## Data Sources & Ingestion
+## Market Data Architecture
 
-### Source Strategy (FMP free tier = 250 req/day)
+Two distinct data flows, intentionally kept separate:
+
+1. **Live, on request — Yahoo Finance, never persisted.** `src/lib/yahoo-finance.ts` is the
+   single module allowed to call `yahoo-finance2`; nothing else imports it. Exposes
+   `getHistoricalPrices(ticker)` (~5 years daily, ascending, plus a quote derived from the
+   same request when possible) and `getQuote(ticker)` (fallback). Used directly by the stock
+   detail page and the price-chart API route — no DB read, no caching beyond a short
+   in-memory TTL (5 min history / 30 s quote) to absorb repeat requests within one warm
+   instance.
+2. **Computed once daily, DB-backed — `scripts/compute-scores.ts`.** The sole batch job.
+   For every active ticker: fetch history from Yahoo Finance (8-way concurrency, 3 retries
+   with exponential backoff on transient failures), compute raw metrics + factor scores,
+   upsert into `factor_scores`, and upsert one row into `prices` for today (ticker, date,
+   OHLCV) — a market-cap/screener snapshot, not a price history. A ticker whose fetch fails
+   after retries is excluded from *all* of that day's writes (no row, never a null-valued
+   row), so it simply keeps yesterday's values rather than being corrupted. Every upsert is
+   keyed so re-running the whole script after a crash is always safe — there is no separate
+   checkpoint/resume mechanism by design (see "What Is Explicitly Out of Scope," Redis/state
+   layers).
+
+This replaced an earlier Tiingo (historical backfill, rate-limited) + Finnhub (live quote)
+two-provider design that required manual rate-limit state tracking and request-time merge
+logic between DB-stored history and a live quote. Yahoo Finance has no documented hard rate
+limit and needs no API key, which is what made collapsing to one provider and one daily batch
+possible.
+
+## Data Sources & Ingestion
 
 | Data | Source | Rate |
 |---|---|---|
-| S&P 500 list | FMP `/v3/sp500_constituent` | 1 request |
+| S&P 500 list | FMP `/v3/sp500_constituent` | 1 request, one-time |
 | S&P 400 + S&P 600 lists | Static CSV (checked in — iShares MDY/SLY constituents) | 0 requests |
-| Company profiles (GICS, shares) | FMP `/v3/profile/{ticker}` | 250/day → 6 days for 1,500 |
+| Company profiles (GICS, shares) | FMP `/v3/profile/{ticker}` | 250/day → 6 days for 1,500, one-time |
 | Quarterly financials (all history) | SEC EDGAR `/api/xbrl/companyfacts/{CIK}.json` | 10 req/sec, no daily limit |
-| Historical prices (2yr seed) | FMP `/v3/historical-price-full/{ticker}` | 250/day → 6 days |
-| Daily price update | FMP `/v3/quotes/{symbols}` (batch) | 3–5 requests for all 1,500 |
+| Live quote + historical prices | Yahoo Finance (`yahoo-finance2`) | No API key, no documented hard limit — see "Market Data Architecture" above |
 
 ### EDGAR XBRL Concept Mapping
 
@@ -384,8 +416,16 @@ invested_capital  = total_equity + total_debt - cash
 roic              = net_income_ttm / invested_capital      (null if invested_capital ≤ 0)
 revenue_stability = 1 - cv(quarterly YoY revenue growth)  (cv = stdev / |mean|)
 net_debt_ebitda   = (total_debt - cash) / ebitda_ttm      (null if ebitda ≤ 0)
-return_12_1       = price[T-21d] / price[T-252d] - 1
-return_1m         = price[T] / price[T-21d] - 1
+```
+
+**Momentum (4-signal weighted model)** — all-or-nothing: every signal is null unless 253+
+daily price points are available (a full trailing 252-trading-day window). No partial windows.
+
+```
+return_12_1             = price[T-21d] / price[T-252d] - 1                         (weight 0.40)
+return_3_1              = price[T-21d] / price[T-63d] - 1                          (weight 0.20)
+momentum_risk_adjusted  = return_12_1 / stdev(daily returns, trailing 252d)        (weight 0.20)
+trend_consistency       = count(daily return > 0, trailing 252d) / 252             (weight 0.20)
 ```
 
 `safeDivide(n, d, opts)` returns null when d is null, zero, or negative (when `requirePositive` set).
@@ -402,7 +442,10 @@ Within each peer pool, for each sub-metric:
 ### Factor Score Aggregation — `src/lib/factors/scores.ts`
 
 ```
-score        = mean of available sub-metric percentiles
+score        = weighted mean of available sub-metric percentiles
+               (per-metric weight from FACTOR_DEFINITIONS[factor].weights; missing
+               entries default to 1 — i.e. an unweighted factor reduces to a plain
+               mean. Only `momentum` currently sets non-default weights.)
 completeness = available_sub_metrics / defined_sub_metrics_for_this_sector
 ```
 
@@ -411,15 +454,23 @@ No minimum completeness floor — the value is surfaced directly in the UI.
 ### Daily Batch — `scripts/compute-scores.ts`
 
 ```
-1. Load all active securities
-2. Update market cap → reassign size buckets where changed
-3. Compute TTM metrics for all tickers (batches of 50)
-4. Compute sector-median momentum (for return_12_1_vs_sector)
-5. For each (sector, size) combination:
+1. Sync sharesOutstanding from EDGAR quarterly filings (one SQL UPDATE)
+2. Load all active securities
+3. Fetch price history from Yahoo Finance for the whole universe (8-way
+   concurrency, 3 retries with backoff on transient failures)
+4. Reassign size buckets from latest Yahoo price × sharesOutstanding
+5. Compute TTM metrics for all tickers (DB-batched fundamentals, 100 at a time)
+6. For each (sector, size) combination:
    a. Resolve peer pool (exact match → sector-only fallback)
-   b. For each factor, apply sector overrides, compute percentiles, aggregate
+   b. For each factor, apply sector overrides + weights, compute percentiles, aggregate
    c. Upsert into factor_scores with today's date
-6. Log: tickers processed, peer groups used, missing data rate by sector
+7. Upsert today's price snapshot (one row per successful ticker) into `prices`
+8. Log: processed/succeeded/failed counts, elapsed time, completion timestamp,
+   peer groups used, missing data rate by sector
+
+A ticker whose Yahoo fetch fails (after retries) is excluded from steps 6–7 entirely for
+that day — no factor_scores row, no price snapshot row — so it keeps its last successful
+day's values rather than being overwritten with nulls.
 ```
 
 ---
@@ -519,11 +570,13 @@ Only begin after Phase 2 UI is complete and reviewed.
 
 9. Install: `drizzle-orm`, `drizzle-kit`, `postgres`
 10. Write schema (`src/lib/db/schema.ts`) + run initial migration against Supabase
-11. `fmp-client.ts`: profile + historical prices + batch quote endpoints
+11. `fmp-client.ts`: profile + GICS classification only (one-time, at universe seed)
 12. `edgar-client.ts`: XBRL company facts parser with concept priority mapping
 13. `seed-universe.ts`: S&P 500 from FMP + S&P 400/600 from static CSVs
 14. `seed-fundamentals.ts`: EDGAR → income, balance sheet, cash flow tables
-15. `seed-prices.ts`: 250 tickers/day from FMP historical endpoint (6-day process)
+15. `yahoo-finance.ts`: single Yahoo Finance interface — `getHistoricalPrices()` +
+    `getQuote()`, no API key, no seeding/backfill step needed (superseded an earlier
+    Tiingo-historical + Finnhub-live two-provider design — see "Market Data Architecture")
 
 ### Phase 4 — Factor Engine + API
 16. `definitions.ts`, `ttm.ts`, `raw-metrics.ts`, `peers.ts`, `normalize.ts`, `scores.ts`, `narrative.ts`
@@ -532,7 +585,10 @@ Only begin after Phase 2 UI is complete and reviewed.
 19. Replace mock data imports in UI with real API calls — no UI changes should be needed
 
 ### Phase 5 — Daily Automation
-20. `refresh-prices.ts` + `compute-scores.ts` as daily cron (Vercel Cron if hosted on Vercel)
+20. `compute-scores.ts` as the sole daily cron (Vercel Cron if hosted on Vercel) — fetches
+    Yahoo Finance directly, no separate price-refresh step. **Not yet wired to a Vercel Cron
+    route as of the Yahoo Finance migration** — currently run manually (`npx tsx
+    scripts/compute-scores.ts`); needed before relying on it in production.
 
 ---
 
@@ -548,6 +604,8 @@ Only begin after Phase 2 UI is complete and reviewed.
 | Any sector with thin peer group | `peer_n` in factor_scores shows sector-all fallback was used |
 | Score symmetry | Mean score across each peer group ≈ 50 (percentile rank property) |
 | Narrative output for AAPL value | Mentions P/E and EV/EBITDA as primary drivers with specific values |
+| Momentum completeness values | Only ever 0 or 1, never partial (0.25/0.5/0.75) — all-or-nothing gate |
+| Recent-IPO ticker (< 253 trading days) momentum | null score, completeness 0 — not partially computed |
 
 ---
 

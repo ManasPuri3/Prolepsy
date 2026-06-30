@@ -1,11 +1,18 @@
 /**
- * Daily factor score computation.
+ * Daily factor score computation — the only batch job in the price/scoring pipeline.
  *
- * Fetches TTM data and price history for all active tickers, computes raw
- * metrics, resolves peer pools, normalizes metrics within each pool, and
- * upserts factor_scores for today's date.
+ * For every active ticker: fetch ~5 years of daily history from Yahoo Finance (concurrency-
+ * limited, retried on transient failures), compute raw metrics from that history plus DB-stored
+ * fundamentals, resolve peer pools, normalize within each pool, and upsert factor_scores. Also
+ * writes one daily price-snapshot row per successful ticker (the only remaining DB write of price
+ * data in the app) so the screener stays fast without per-row live calls.
  *
- * Run after refresh-prices.ts so market caps and size buckets are current.
+ * A ticker whose Yahoo fetch fails (after retries) is excluded from *all* of today's writes —
+ * no factor_scores row, no price snapshot — so it simply falls through to its last successful
+ * day's data rather than being overwritten with nulls.
+ *
+ * Idempotent: every upsert is keyed so re-running this script (e.g. after a crash) is always
+ * safe — that's the resume story; there's no separate checkpoint/resume state.
  *
  * Usage: npx tsx scripts/compute-scores.ts
  */
@@ -24,15 +31,21 @@ import { buildTtmMetrics } from "@/lib/factors/ttm";
 import { computeRawMetrics, type RawMetrics, type PricePoint } from "@/lib/factors/raw-metrics";
 import { resolvePeerPool, type SizeBucket } from "@/lib/factors/peers";
 import { computeAllFactors } from "@/lib/factors/scores";
+import { getHistoricalPrices, type YfPricePoint } from "@/lib/yahoo-finance";
+import { acquireLock, releaseLock } from "./lock";
 import type { FactorKey } from "@/lib/factors/definitions";
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
+const JOB_ID = "compute-scores";
+
 const INCOME_QUARTER_LIMIT = 16;
-const PRICE_LOOKBACK_DAYS  = 400; // covers 253 trading days + weekends/holidays
-const BATCH_SIZE           = 100; // tickers per bulk DB fetch round-trip
+const BATCH_SIZE           = 100; // tickers per bulk DB fetch round-trip (fundamentals)
+const PRICE_CONCURRENCY    = 8;   // concurrent Yahoo Finance requests
+const PRICE_RETRIES        = 3;   // per-ticker retry budget (1s/2s/4s backoff — see yahoo-finance.ts)
+
 const TODAY = new Date().toISOString().slice(0, 10);
 
 // ---------------------------------------------------------------------------
@@ -52,6 +65,38 @@ function chunk<T>(arr: T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let i = 0; i < arr.length; i += size) chunks.push(arr.slice(i, i + size));
   return chunks;
+}
+
+function formatDuration(ms: number): string {
+  const totalSeconds = Math.floor(ms / 1000);
+  const m = Math.floor(totalSeconds / 60);
+  const s = totalSeconds % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function sizeBucketFromMarketCap(marketCap: number): SizeBucket {
+  if (marketCap >= 10_000_000_000) return "large";
+  if (marketCap >= 2_000_000_000) return "mid";
+  return "small";
+}
+
+/** Run `fn` over `items` with at most `limit` in flight at once. */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      results[i] = await fn(items[i]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 }
 
 // ---------------------------------------------------------------------------
@@ -80,7 +125,7 @@ async function loadSecurities(): Promise<Security[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Step 2: Bulk-fetch financial rows for a batch of tickers
+// Step 2: Bulk-fetch financial rows for a batch of tickers (unchanged — DB-sourced)
 // ---------------------------------------------------------------------------
 
 type IncomeRow   = typeof incomeStatements.$inferSelect;
@@ -156,30 +201,43 @@ async function fetchFundamentals(tickers: string[]): Promise<{
 }
 
 // ---------------------------------------------------------------------------
-// Step 3: Bulk-fetch price history for a batch of tickers
+// Step 3: Fetch price history from Yahoo Finance for the whole universe
 // ---------------------------------------------------------------------------
 
-async function fetchPriceHistory(
-  tickers: string[],
-): Promise<Map<string, PricePoint[]>> {
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - PRICE_LOOKBACK_DAYS);
-  const cutoffStr = cutoff.toISOString().slice(0, 10);
+type PriceFetchResult = {
+  priceMap:       Map<string, PricePoint[]>;   // DESC by date — raw-metrics.ts convention
+  latestPointMap: Map<string, YfPricePoint>;   // most recent point — market cap + snapshot write
+  failed:         Set<string>;
+};
 
-  const rows = await db
-    .select({ ticker: prices.ticker, date: prices.date, close: prices.close })
-    .from(prices)
-    .where(and(inArray(prices.ticker, tickers), gte(prices.date, cutoffStr)))
-    .orderBy(prices.ticker, desc(prices.date));
+async function fetchAllPriceHistory(tickers: string[]): Promise<PriceFetchResult> {
+  const priceMap       = new Map<string, PricePoint[]>();
+  const latestPointMap = new Map<string, YfPricePoint>();
+  const failed         = new Set<string>();
 
-  const map = new Map<string, PricePoint[]>();
-  for (const r of rows) {
-    if (r.ticker == null || r.close == null) continue;
-    const arr = map.get(r.ticker) ?? [];
-    arr.push({ date: r.date, close: r.close });
-    map.set(r.ticker, arr);
-  }
-  return map;
+  let done = 0;
+  await mapWithConcurrency(tickers, PRICE_CONCURRENCY, async (ticker) => {
+    const history = await getHistoricalPrices(ticker, { retries: PRICE_RETRIES });
+    done++;
+    if (done % 100 === 0 || done === tickers.length) {
+      process.stdout.write(`\r  Price fetch: ${done}/${tickers.length} ...`);
+    }
+
+    if (history.points.length === 0) {
+      failed.add(ticker);
+      return;
+    }
+
+    // raw-metrics.ts expects DESC (index 0 = most recent)
+    const descending: PricePoint[] = [...history.points]
+      .reverse()
+      .map((p) => ({ date: p.date, close: p.close }));
+    priceMap.set(ticker, descending);
+    latestPointMap.set(ticker, history.points[history.points.length - 1]);
+  });
+  process.stdout.write("\n");
+
+  return { priceMap, latestPointMap, failed };
 }
 
 // ---------------------------------------------------------------------------
@@ -219,11 +277,70 @@ async function upsertScores(rows: ScoreRow[]): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Step 5: Upsert today's price snapshot (only tickers with a successful Yahoo fetch)
+// ---------------------------------------------------------------------------
+
+type PriceSnapshotRow = {
+  ticker:   string;
+  date:     string;
+  open:     number | null;
+  high:     number | null;
+  low:      number | null;
+  close:    number;
+  adjClose: number; // already adjusted — see yahoo-finance.ts
+  volume:   number | null;
+};
+
+async function upsertPriceSnapshots(rows: PriceSnapshotRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  for (const batch of chunk(rows, 500)) {
+    await db
+      .insert(prices)
+      .values(batch)
+      .onConflictDoUpdate({
+        target: [prices.ticker, prices.date],
+        set: {
+          open:     sql`excluded.open`,
+          high:     sql`excluded.high`,
+          low:      sql`excluded.low`,
+          close:    sql`excluded.close`,
+          adjClose: sql`excluded.adj_close`,
+          volume:   sql`excluded.volume`,
+        },
+      });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
 async function main() {
+  acquireLock(JOB_ID);
+  const startedAt = Date.now();
   console.log(`\ncompute-scores — ${TODAY}\n`);
+
+  // ── sharesOutstanding sync (was refresh-prices.ts step 1) ────────────────
+  // Finnhub is gone; Yahoo quotes don't carry share counts either, so this still
+  // comes from the most recent quarterly income statement seeded by seed-fundamentals.ts.
+  await pgClient`
+    UPDATE securities s
+    SET shares_outstanding = i.shares_diluted
+    FROM (
+      SELECT DISTINCT ON (ticker) ticker, shares_diluted
+      FROM income_statements
+      WHERE period_type = 'quarterly'
+        AND shares_diluted IS NOT NULL
+        AND shares_diluted > 0
+      ORDER BY ticker, period_end DESC
+    ) i
+    WHERE s.ticker = i.ticker
+      AND (
+        s.shares_outstanding IS NULL
+        OR s.shares_outstanding != i.shares_diluted
+      )
+  `;
+  console.log("sharesOutstanding synced from EDGAR");
 
   // ── Step 1: Universe ──────────────────────────────────────────────────────
   const allSecurities = await loadSecurities();
@@ -232,35 +349,62 @@ async function main() {
 
   const secMap = new Map(allSecurities.map((s) => [s.ticker, s]));
 
-  // ── Step 2 & 3: Fetch all data in batches, compute raw metrics ────────────
+  // ── Step 3: Price history from Yahoo Finance (whole universe up front) ────
+  console.log(`Fetching price history (concurrency ${PRICE_CONCURRENCY}, retries ${PRICE_RETRIES})...`);
+  const { priceMap, latestPointMap, failed: failedTickers } = await fetchAllPriceHistory(activeTickers);
+  console.log(`  Succeeded: ${activeTickers.length - failedTickers.size}  Failed: ${failedTickers.size}`);
+
+  // ── Size bucket reassignment (was refresh-prices.ts step 4) ───────────────
+  // Mutates secMap in place so today's peer-pool grouping uses the fresh bucket,
+  // not yesterday's — this used to be guaranteed by running refresh-prices.ts as a
+  // separate, earlier script; now it has to happen inline before grouping below.
+  let bucketChanges = 0;
+  for (const ticker of activeTickers) {
+    if (failedTickers.has(ticker)) continue;
+    const sec = secMap.get(ticker)!;
+    if (sec.sharesOutstanding == null || sec.sharesOutstanding <= 0) continue;
+    const price = latestPointMap.get(ticker)!.close;
+    const marketCap = price * sec.sharesOutstanding;
+    const newBucket = sizeBucketFromMarketCap(marketCap);
+    if (newBucket !== sec.sizeBucket) {
+      await db.update(securities).set({ sizeBucket: newBucket }).where(eq(securities.ticker, ticker));
+      sec.sizeBucket = newBucket;
+      bucketChanges++;
+    }
+  }
+  console.log(`  Size bucket changes: ${bucketChanges}`);
+
+  // ── Step 2 & raw metrics: fundamentals in DB batches, combined with Yahoo prices ──
   const allRawMetrics = new Map<string, RawMetrics | null>();
-  const missingTickers: string[] = [];
+  const missingTtmTickers: string[] = [];
 
   let processed = 0;
   for (const batchTickers of chunk(activeTickers, BATCH_SIZE)) {
-    const [{ incomeMap, balanceMap, cashFlowMap }, priceMap] = await Promise.all([
-      fetchFundamentals(batchTickers),
-      fetchPriceHistory(batchTickers),
-    ]);
+    const { incomeMap, balanceMap, cashFlowMap } = await fetchFundamentals(batchTickers);
 
     for (const ticker of batchTickers) {
+      if (failedTickers.has(ticker)) {
+        allRawMetrics.set(ticker, null);
+        continue;
+      }
+
       const sec          = secMap.get(ticker)!;
-      const incomeRows   = incomeMap.get(ticker)   ?? [];
-      const balanceRows  = balanceMap.get(ticker)  ?? [];
-      const cashFlowRows = cashFlowMap.get(ticker) ?? [];
-      const tickerPrices = priceMap.get(ticker)    ?? [];
+      const incomeRows    = incomeMap.get(ticker)   ?? [];
+      const balanceRows   = balanceMap.get(ticker)  ?? [];
+      const cashFlowRows  = cashFlowMap.get(ticker) ?? [];
+      const tickerPrices  = priceMap.get(ticker)!; // present — ticker is not in failedTickers
 
       const ttm = buildTtmMetrics(
         ticker,
         incomeRows,
         balanceRows,
         cashFlowRows,
-        tickerPrices[0]?.close ?? null,
+        latestPointMap.get(ticker)!.close,
         sec.sharesOutstanding,
       );
 
       if (ttm.completeness < 1) {
-        missingTickers.push(ticker);
+        missingTtmTickers.push(ticker);
         allRawMetrics.set(ticker, null);
         continue;
       }
@@ -272,38 +416,13 @@ async function main() {
     process.stdout.write(`\r  Raw metrics: ${processed}/${activeTickers.length} ...`);
   }
   process.stdout.write("\n");
-  console.log(`  Missing TTM data: ${missingTickers.length} tickers`);
+  console.log(`  Missing TTM data: ${missingTtmTickers.length} tickers`);
 
-  // ── Step 4: Fill return_12_1_vs_sector ───────────────────────────────────
-  const sectorReturn12Map = new Map<string, number[]>();
-  for (const [ticker, rm] of allRawMetrics) {
-    if (rm == null || rm.return_12_1 == null) continue;
-    const sector = secMap.get(ticker)!.gicsSector;
-    if (!sector) continue;
-    const arr = sectorReturn12Map.get(sector) ?? [];
-    arr.push(rm.return_12_1);
-    sectorReturn12Map.set(sector, arr);
-  }
-  const sectorMedianMap = new Map<string, number | null>();
-  for (const [sector, vals] of sectorReturn12Map) {
-    sectorMedianMap.set(sector, median(vals));
-  }
-  for (const [ticker, rm] of allRawMetrics) {
-    if (rm == null) continue;
-    const sector = secMap.get(ticker)!.gicsSector;
-    if (!sector) continue;
-    const med = sectorMedianMap.get(sector) ?? null;
-    rm.return_12_1_vs_sector =
-      rm.return_12_1 != null && med != null ? rm.return_12_1 - med : null;
-  }
-
-  // ── Step 5: Resolve peer pools and compute factor scores ──────────────────
-  // Collect candidates (active tickers with valid sector + size + raw metrics)
+  // ── Resolve peer pools and compute factor scores ───────────────────────────
   const candidates = activeTickers
     .map((t) => secMap.get(t)!)
     .filter((s) => s.gicsSector && s.sizeBucket);
 
-  // Group tickers by (sector, sizeBucket)
   const groupMap = new Map<string, string[]>();
   for (const ticker of activeTickers) {
     const sec = secMap.get(ticker)!;
@@ -318,19 +437,10 @@ async function main() {
   const scoreRows: ScoreRow[] = [];
   let poolsProcessed = 0;
 
-  // Two data structures prevent duplicate scoring:
-  //
-  // poolResultsCache: keyed by `sector~usedSize`. When sector-all fallback is
-  //   triggered by multiple size buckets (e.g. Utilities~mid and Utilities~small
-  //   both fall back to Utilities~all), the percentile computation runs once and
-  //   the result is reused for the second group.
-  //
-  // scoredTickers: tracks tickers that already received a score row. When a
-  //   sector-all fallback pool is computed, its validPool contains ALL sector
-  //   tickers (including those already scored in their own exact-match pool).
-  //   We skip those to avoid duplicate (ticker, date, factor) rows, which
-  //   PostgreSQL rejects with "ON CONFLICT DO UPDATE command cannot affect
-  //   row a second time".
+  // poolResultsCache: keyed by `sector~usedSize`, reused when multiple size buckets
+  // fall back to the same sector-all pool. scoredTickers: prevents writing a ticker
+  // twice when its exact-match pool AND a sibling bucket's sector-all fallback both
+  // touch it (Postgres rejects a duplicate (ticker, date, factor) in one upsert batch).
   const poolResultsCache = new Map<string, ReturnType<typeof computeAllFactors>>();
   const scoredTickers = new Set<string>();
 
@@ -338,16 +448,11 @@ async function main() {
     const [sector, size] = key.split("~") as [string, SizeBucket];
     const { pool, usedSize } = resolvePeerPool(candidates, sector, size);
 
-    // Full peer pool filtered to tickers with valid raw metrics.
-    // Used for percentile computation — must include ALL sector members
-    // when falling back, so that small-cap tickers are correctly ranked
-    // against their larger-cap peers.
     const validPool = pool.filter((t) => allRawMetrics.get(t) != null);
     const poolKey = `${sector}~${usedSize}`;
 
     if (validPool.length === 0) continue;
 
-    // Compute (or reuse cached) factor scores for the full pool.
     let poolResults = poolResultsCache.get(poolKey);
     if (!poolResults) {
       const sectorCode = secMap.get(validPool[0])?.gicsSectorCode ?? null;
@@ -359,10 +464,6 @@ async function main() {
       poolsProcessed++;
     }
 
-    // Save scores only for tickers in this specific (sector, size) group
-    // that haven't already been written. This prevents large-cap tickers
-    // (scored in their exact-match pool) from being re-scored when a
-    // smaller size bucket falls back to the sector-all pool.
     for (const ticker of groupTickers) {
       if (allRawMetrics.get(ticker) == null) continue;
       if (scoredTickers.has(ticker)) continue;
@@ -387,21 +488,34 @@ async function main() {
     }
   }
 
-  await upsertScores(scoreRows);
+  // ── Upserts: factor scores + today's price snapshot ───────────────────────
+  const snapshotRows: PriceSnapshotRow[] = [...latestPointMap.entries()].map(([ticker, p]) => ({
+    ticker,
+    date:     TODAY,
+    open:     p.open,
+    high:     p.high,
+    low:      p.low,
+    close:    p.close,
+    adjClose: p.close,
+    volume:   p.volume,
+  }));
+
+  await Promise.all([upsertScores(scoreRows), upsertPriceSnapshots(snapshotRows)]);
 
   // ── Summary ────────────────────────────────────────────────────────────────
-  console.log(`\nDone.`);
-  console.log(`  Tickers scored:      ${activeTickers.length - missingTickers.length}`);
+  console.log(`\nScoring summary`);
+  console.log(`  Tickers scored:      ${activeTickers.length - missingTtmTickers.length - failedTickers.size}`);
   console.log(`  Peer pools computed: ${poolsProcessed}`);
   console.log(`  Score rows upserted: ${scoreRows.length}`);
-  console.log(`  Missing TTM:         ${missingTickers.length}`);
+  console.log(`  Price snapshots:     ${snapshotRows.length}`);
+  console.log(`  Missing TTM:         ${missingTtmTickers.length}`);
 
   const sectorCounts = new Map<string, { total: number; missing: number }>();
   for (const ticker of activeTickers) {
     const s = secMap.get(ticker)!.gicsSector ?? "(no sector)";
     const entry = sectorCounts.get(s) ?? { total: 0, missing: 0 };
     entry.total++;
-    if (missingTickers.includes(ticker)) entry.missing++;
+    if (missingTtmTickers.includes(ticker) || failedTickers.has(ticker)) entry.missing++;
     sectorCounts.set(s, entry);
   }
   console.log("\nSector breakdown:");
@@ -411,8 +525,19 @@ async function main() {
       `  ${sector.padEnd(40)} ${c.total - c.missing}/${c.total} scored  (${pct}% missing)`,
     );
   }
+
+  const elapsedMs = Date.now() - startedAt;
+  console.log(`\nRun summary`);
+  console.log(`  Processed:  ${activeTickers.length}`);
+  console.log(`  Succeeded:  ${activeTickers.length - failedTickers.size}`);
+  console.log(`  Failed:     ${failedTickers.size}${failedTickers.size > 0 ? ` (${[...failedTickers].slice(0, 20).join(", ")}${failedTickers.size > 20 ? ", ..." : ""})` : ""}`);
+  console.log(`  Elapsed:    ${formatDuration(elapsedMs)}`);
+  console.log(`  Completed:  ${new Date().toISOString()}`);
 }
 
+// Release lock on every exit path, including process.exit() calls inside main()
+process.on("exit", () => releaseLock(JOB_ID));
+
 main()
-  .catch(console.error)
+  .catch((err) => { console.error(err); process.exit(1); })
   .finally(() => pgClient.end());

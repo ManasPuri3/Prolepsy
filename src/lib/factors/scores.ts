@@ -1,7 +1,9 @@
 /**
  * Factor score aggregation.
  *
- * score        = mean of available sub-metric percentiles
+ * score        = weighted mean of available sub-metric percentiles
+ *                (FACTOR_DEFINITIONS[factor].weights; metrics without an entry default
+ *                to weight 1 — i.e. an unweighted factor reduces to a plain mean)
  * completeness = available_sub_metrics / defined_sub_metrics_for_this_sector
  *
  * No minimum completeness floor — the value is surfaced directly in the UI.
@@ -60,23 +62,32 @@ export function computeFactorScores(
     normalizedByMetric.set(metric, normalizeMetric(metric, rawValues));
   }
 
+  // Not every factor's literal type has a `weights` property (only momentum does) —
+  // cast through `unknown` to read it generically; missing entries default to weight 1 below.
+  const weights = (FACTOR_DEFINITIONS[factor] as unknown as {
+    weights?: Partial<Record<MetricKey, number>>;
+  }).weights;
+
   // Aggregate to factor score per ticker
   for (const ticker of poolMetrics.keys()) {
     const subScores: Partial<Record<MetricKey, SubScore>> = {};
-    let sumPercentile = 0;
+    let weightedSum = 0;
+    let weightTotal = 0;
     let availableCount = 0;
 
     for (const metric of metrics) {
       const sub = normalizedByMetric.get(metric)!.get(ticker)!;
       subScores[metric] = sub;
       if (sub.available && sub.percentile != null) {
-        sumPercentile += sub.percentile;
+        const w = weights?.[metric] ?? 1;
+        weightedSum += sub.percentile * w;
+        weightTotal += w;
         availableCount++;
       }
     }
 
     const completeness = availableCount / metrics.length;
-    const score = availableCount > 0 ? sumPercentile / availableCount : null;
+    const score = weightTotal > 0 ? weightedSum / weightTotal : null;
 
     result.set(ticker, {
       factor,

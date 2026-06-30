@@ -41,8 +41,8 @@ data/sp500.csv
 data/sp400.csv
 data/sp600.csv
 
-# Tiingo rate-limit state (written by seed-prices.ts, not for version control)
-.tiingo-state.json
+# Job lock files (written by ingestion scripts, not for version control)
+*.lock
 
 # Claude Code conversation export transcripts
 *.txt

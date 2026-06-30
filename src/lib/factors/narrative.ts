@@ -63,12 +63,20 @@ function fmtValue(metric: MetricKey, value: number): string {
     "fcf_growth_yoy",
     "revenue_cagr_3yr",
     "return_12_1",
-    "return_1m",
-    "return_12_1_vs_sector",
+    "return_3_1",
+    "trend_consistency",
   ]);
+
+  // Plain ratio — not a percentage, and a P/E-style "x" suffix would be misleading
+  // for a risk-adjusted return. (current_ratio intentionally keeps its prior "x"
+  // formatting here — unrelated to this migration, not changing it.)
+  const plainMetrics: Set<MetricKey> = new Set(["momentum_risk_adjusted"]);
 
   if (pctMetrics.has(metric)) {
     return `${(value * 100).toFixed(1)}%`;
+  }
+  if (plainMetrics.has(metric)) {
+    return value.toFixed(2);
   }
 
   // Ratio / multiple metrics

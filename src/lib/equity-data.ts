@@ -5,8 +5,8 @@
  * All functions require a server context — never import in client components.
  */
 
-import { and, desc, eq, gte, ilike, inArray, or } from "drizzle-orm";
-import { getLivePrice } from "@/lib/live-price";
+import { and, desc, eq, ilike, inArray, or } from "drizzle-orm";
+import { getHistoricalPrices, getQuote } from "@/lib/yahoo-finance";
 import { db } from "@/lib/db/client";
 import { securities, prices, factorScores } from "@/lib/db/schema";
 import {
@@ -41,9 +41,9 @@ function fmtMetric(metric: string, value: number | null): string | null {
     "gross_margin", "operating_margin", "net_profit_margin",
     "roic", "roe", "rote", "revenue_stability",
     "revenue_growth_yoy", "eps_growth_yoy", "fcf_growth_yoy", "revenue_cagr_3yr",
-    "return_12_1", "return_1m", "return_12_1_vs_sector",
+    "return_12_1", "return_3_1", "trend_consistency",
   ]);
-  const plainMetrics = new Set(["current_ratio"]);
+  const plainMetrics = new Set(["current_ratio", "momentum_risk_adjusted"]);
   if (pctMetrics.has(metric)) return `${(value * 100).toFixed(1)}%`;
   if (plainMetrics.has(metric)) return value.toFixed(2);
   return `${value.toFixed(1)}×`;
@@ -186,40 +186,32 @@ export async function getEquityDetail(ticker: string): Promise<EquityDetail | nu
     memberCount: anyRow?.peerN ?? 0,
   };
 
-  // Historical prices (DB) and live quote (Finnhub) fetched in parallel.
-  // DB rows drive sparkline + momentum factor inputs; Finnhub drives the
-  // displayed current price and day change. On any Finnhub failure, liveQuote
-  // is null and we fall back to the latest DB close.
-  const [priceRows, liveQuote] = await Promise.all([
-    db
-      .select({ date: prices.date, close: prices.close })
-      .from(prices)
-      .where(and(
-        eq(prices.ticker, tickerUp),
-        gte(prices.date, new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10)),
-      ))
-      .orderBy(desc(prices.date))
-      .limit(270),
-    getLivePrice(tickerUp),
-  ]);
+  // Historical prices + a quote derived from the same Yahoo Finance request (one
+  // request in the common case). Only fall back to a standalone getQuote() call
+  // when the chart response's meta didn't carry enough to derive a quote.
+  const { points: history, quote: chartQuote } = await getHistoricalPrices(tickerUp);
+  const quote = chartQuote ?? (await getQuote(tickerUp));
 
-  const dbLatestClose = priceRows[0]?.close ?? null;
-  const dbPrevClose   = priceRows[1]?.close ?? null;
+  // `history` is ascending; mirror the old ~270-trading-day window (≈400 calendar days)
+  const recent = history.slice(-270);
+  const latestClose = recent.length > 0 ? recent[recent.length - 1].close : null;
+  const prevClose    = recent.length > 1 ? recent[recent.length - 2].close : null;
 
-  // Live values take priority; graceful fallback to DB on Finnhub failure
-  const currentPrice = liveQuote?.price ?? dbLatestClose ?? 0;
-  const priceChangePct = liveQuote
-    ? liveQuote.changePct
-    : dbLatestClose != null && dbPrevClose != null && dbPrevClose !== 0
-      ? ((dbLatestClose - dbPrevClose) / dbPrevClose) * 100
+  // Quote takes priority; fall back to the historical series on quote failure —
+  // both sources are Yahoo Finance, so header and chart stay internally consistent.
+  const currentPrice = quote?.price ?? latestClose ?? 0;
+  const priceChangePct = quote
+    ? quote.changePct
+    : latestClose != null && prevClose != null && prevClose !== 0
+      ? ((latestClose - prevClose) / prevClose) * 100
       : 0;
 
-  // ~52 weekly data points for header sparkline (every 5th daily, reversed oldest-first)
-  const sparkline = priceRows
-    .slice(0, 260)
-    .filter((_, i) => i % 5 === 0)
-    .map((r) => r.close ?? 0)
-    .reverse();
+  // ~52 weekly data points for header sparkline (every 5th day counting back from
+  // the most recent, oldest-first) — same sampling as before, now Yahoo-sourced.
+  const last260 = recent.slice(-260);
+  const sparkline: number[] = [];
+  for (let i = last260.length - 1; i >= 0; i -= 5) sparkline.push(last260[i].close);
+  sparkline.reverse();
 
   const sharesOut  = sec.sharesOutstanding ?? null;
   const marketCap  = currentPrice && sharesOut ? currentPrice * sharesOut : 0;

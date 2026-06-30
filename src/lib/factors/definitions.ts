@@ -1,6 +1,9 @@
-export const FACTOR_VERSION = "1.0.0";
+// 1.1.0: Momentum redesigned as a 4-signal weighted model (see momentum's `weights` below)
+export const FACTOR_VERSION = "1.1.0";
 
-// GICS sector code '40' = Financials, '60' = Real Estate
+// GICS sector code '40' = Financials, '60' = Real Estate.
+// `weights` is optional per factor — missing entries default to 1 (equal-weighted mean)
+// in computeFactorScores(); only `momentum` currently overrides this.
 export const FACTOR_DEFINITIONS = {
   value: {
     label: "Value",
@@ -24,8 +27,17 @@ export const FACTOR_DEFINITIONS = {
   },
   momentum: {
     label: "Momentum",
-    defaultMetrics: ["return_12_1", "return_1m", "return_12_1_vs_sector"] as const,
+    // 4-signal model (see raw-metrics.ts): 12-1 return, 3-1 return, risk-adjusted
+    // momentum, trend consistency. All-or-nothing — null unless 253+ daily price
+    // points are available (a full trailing 252-trading-day window).
+    defaultMetrics: ["return_12_1", "return_3_1", "momentum_risk_adjusted", "trend_consistency"] as const,
     sectorOverrides: {},
+    weights: {
+      return_12_1:             0.40,
+      return_3_1:               0.20,
+      momentum_risk_adjusted:   0.20,
+      trend_consistency:        0.20,
+    },
   },
   financial_health: {
     label: "Financial Health",
@@ -55,8 +67,9 @@ export const METRIC_DEFINITIONS = {
   fcf_growth_yoy:        { label: "FCF Growth (YoY)",     betterIs: "higher", excludeIfNonPositive: [] },
   revenue_cagr_3yr:      { label: "Revenue CAGR (3yr)",   betterIs: "higher", excludeIfNonPositive: [] },
   return_12_1:           { label: "12-1 Mo Return",       betterIs: "higher", excludeIfNonPositive: [] },
-  return_1m:             { label: "1-Month Return",        betterIs: "higher", excludeIfNonPositive: [] },
-  return_12_1_vs_sector: { label: "Sector-Relative Mo.",  betterIs: "higher", excludeIfNonPositive: [] },
+  return_3_1:             { label: "3-1 Mo Return",         betterIs: "higher", excludeIfNonPositive: [] },
+  momentum_risk_adjusted: { label: "Risk-Adj. Momentum",    betterIs: "higher", excludeIfNonPositive: [] },
+  trend_consistency:      { label: "Trend Consistency",     betterIs: "higher", excludeIfNonPositive: [] },
   net_debt_ebitda:       { label: "Net Debt / EBITDA",    betterIs: "lower",  excludeIfNonPositive: ["ebitda_ttm"] },
   interest_coverage:     { label: "Interest Coverage",    betterIs: "higher", excludeIfNonPositive: ["interest_expense_ttm"] },
   current_ratio:         { label: "Current Ratio",        betterIs: "higher", excludeIfNonPositive: ["current_liabilities"] },

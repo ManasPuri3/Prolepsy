@@ -4,10 +4,6 @@
  * All functions are pure; no DB access. The caller (compute-scores.ts or a
  * test script) is responsible for fetching TtmMetrics and price history and
  * passing them in.
- *
- * return_12_1_vs_sector is NOT computed here — it requires the sector median
- * of return_12_1 across the peer pool, which is computed in compute-scores.ts
- * after all tickers have their individual metrics. Set it to null here.
  */
 
 import type { TtmMetrics } from "./ttm";
@@ -53,6 +49,14 @@ function coefficientOfVariation(values: number[]): number | null {
   const variance =
     values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length;
   return Math.sqrt(variance) / Math.abs(mean);
+}
+
+/** Population standard deviation. Returns null for an empty array. */
+function populationStdev(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length;
+  return Math.sqrt(variance);
 }
 
 /**
@@ -177,25 +181,59 @@ export function computeRawMetrics(
       ? (c.revenue / ty.revenue) ** (1 / 3) - 1
       : null;
 
-  // --- Momentum metrics (require price history) ---
+  // --- Momentum metrics (4-signal model; require 253+ daily price points) ---
+  //
+  // All four signals are all-or-nothing: a ticker either has a full trailing
+  // 252-trading-day window or every momentum metric is null. No partial windows —
+  // see definitions.ts for the rationale (matches the spec's "do not fabricate values").
 
-  const priceNow  = priceAtOffset(prices, 0);    // T
-  const price1m   = priceAtOffset(prices, 21);   // T - 21 trading days (~1 month)
-  const price12m  = priceAtOffset(prices, 252);  // T - 252 trading days (~12 months)
+  const MOMENTUM_LOOKBACK_DAYS = 252;
+  const hasFullMomentumWindow = prices.length >= MOMENTUM_LOOKBACK_DAYS + 1;
 
-  // 12-1 month momentum: T-21 vs T-252 (skips the last month of reversal noise)
-  const return_12_1: number | null =
-    price1m != null && price12m != null && price12m !== 0
-      ? price1m / price12m - 1
-      : null;
+  let return_12_1: number | null = null;
+  let return_3_1: number | null = null;
+  let momentum_risk_adjusted: number | null = null;
+  let trend_consistency: number | null = null;
 
-  const return_1m: number | null =
-    priceNow != null && price1m != null && price1m !== 0
-      ? priceNow / price1m - 1
-      : null;
+  if (hasFullMomentumWindow) {
+    const price1m  = priceAtOffset(prices, 21);   // T - 21 trading days (~1 month)
+    const price3m  = priceAtOffset(prices, 63);   // T - 63 trading days (~3 months)
+    const price12m = priceAtOffset(prices, 252);  // T - 252 trading days (~12 months)
 
-  // Sector-relative momentum is computed after all peers are collected (compute-scores.ts).
-  const return_12_1_vs_sector: number | null = null;
+    // Signal 1 (weight 0.40): 12-1 month return — skips the last month of reversal noise
+    return_12_1 =
+      price1m != null && price12m != null && price12m !== 0
+        ? price1m / price12m - 1
+        : null;
+
+    // Signal 2 (weight 0.20): 3-1 month return
+    return_3_1 =
+      price1m != null && price3m != null && price3m !== 0
+        ? price1m / price3m - 1
+        : null;
+
+    // Daily returns over the trailing 252 trading days, used by signals 3 and 4
+    const dailyReturns: number[] = [];
+    for (let i = 0; i < MOMENTUM_LOOKBACK_DAYS; i++) {
+      const pToday = prices[i]?.close;
+      const pPrev  = prices[i + 1]?.close;
+      if (pToday != null && pPrev != null && pPrev !== 0) {
+        dailyReturns.push(pToday / pPrev - 1);
+      }
+    }
+
+    // Signal 3 (weight 0.20): risk-adjusted momentum — 12-1 return ÷ stdev of daily returns
+    const stdev = populationStdev(dailyReturns);
+    momentum_risk_adjusted =
+      return_12_1 != null && stdev != null && stdev !== 0 ? return_12_1 / stdev : null;
+
+    // Signal 4 (weight 0.20): trend consistency — fraction of positive daily returns.
+    // Rewards companies whose gains came smoothly rather than via a few volatile spikes.
+    trend_consistency =
+      dailyReturns.length > 0
+        ? dailyReturns.filter((r) => r > 0).length / dailyReturns.length
+        : null;
+  }
 
   // --- Financial health metrics ---
 
@@ -241,8 +279,9 @@ export function computeRawMetrics(
 
     // Momentum
     return_12_1,
-    return_1m,
-    return_12_1_vs_sector,
+    return_3_1,
+    momentum_risk_adjusted,
+    trend_consistency,
 
     // Financial health
     net_debt_ebitda,

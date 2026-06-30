@@ -14,8 +14,29 @@ Scores are descriptive peer comparisons, not return predictions.
 | Language | TypeScript throughout |
 | Database | Supabase (managed Postgres) |
 | ORM | Drizzle ORM |
+| Market data | Yahoo Finance (`yahoo-finance2`) — single provider, no API key |
 | Styling | Tailwind CSS + shadcn/ui tokens |
 | Charts | lightweight-charts (price), SVG radar (factors) |
+
+---
+
+## Architecture: live data vs. computed signals
+
+The app cleanly separates two kinds of data:
+
+- **Live, on-demand (Yahoo Finance, never stored):** the stock detail page's header quote
+  and price chart. Every page view fetches directly from Yahoo Finance via
+  `src/lib/yahoo-finance.ts` — the only module in the app that talks to Yahoo. No database
+  involved, no merge logic, no staleness window beyond a short in-memory cache (5 min for
+  history, 30 s for quotes).
+- **Computed daily, database-backed:** factor scores, composite scores, the homepage
+  leaderboard, and the screener. All of this comes from `factor_scores`, written once a day
+  by `scripts/compute-scores.ts` — the single batch job that fetches every active ticker's
+  history from Yahoo Finance, computes raw metrics and peer-relative percentiles, and upserts
+  the results. The `prices` table is *not* a price history anymore; it holds one row per
+  ticker per day (a market-cap snapshot for the screener), written only by this batch.
+
+This means the database is the source of truth for *research signals*, never for live prices.
 
 ---
 
@@ -24,7 +45,7 @@ Scores are descriptive peer comparisons, not return predictions.
 ### 1. Clone and install
 
 ```bash
-git clone https://github.com/your-username/prolepsy.git
+git clone https://github.com/ManasPuri3/Prolepsy.git
 cd prolepsy
 npm install
 ```
@@ -33,10 +54,10 @@ npm install
 
 ```bash
 cp .env.example .env.local
-# Fill in DATABASE_URL, TIINGO_TOKEN, FINNHUB_TOKEN
+# Fill in DATABASE_URL (and EDGAR_USER_AGENT for fundamentals ingestion)
 ```
 
-See `.env.example` for descriptions of each variable.
+Yahoo Finance needs no API key. See `.env.example` for the full variable list.
 
 ### 3. Run database migrations
 
@@ -62,37 +83,19 @@ Pulls quarterly income statements, balance sheets, and cash flows from SEC EDGAR
 npx tsx scripts/seed-fundamentals.ts
 ```
 
-### 6. Seed price history (~2 days, rate-limited)
-
-Tiingo free tier: 50 requests/hour, 1,000/day. The script tracks rate-limit state across runs:
-
-```bash
-npx tsx scripts/seed-prices.ts --resume
-```
-
-Schedule hourly via Windows Task Scheduler to run unattended:
-
-```
-schtasks /create /tn "Prolepsy-SeedPrices" ^
-  /tr "cmd /c \"cd /d C:\path\to\Prolepsy && npx tsx scripts/seed-prices.ts --resume\"" ^
-  /sc HOURLY /f
-```
-
-Remove the task when seeding is complete:
-
-```
-schtasks /delete /tn "Prolepsy-SeedPrices" /f
-```
-
-### 7. Compute factor scores
+### 6. Compute factor scores
 
 ```bash
 npx tsx scripts/compute-scores.ts
 ```
 
-Generates peer-relative percentile scores for all five factors. Run once after seeding, then daily after `refresh-prices.ts`.
+This is the only price-related step — no separate historical backfill, no rate-limit waiting.
+For every active ticker it fetches ~5 years of daily history from Yahoo Finance (8 concurrent
+requests, retried on transient failures), computes raw metrics + peer-relative percentile
+scores for all five factors, and writes a daily price snapshot for the screener. A full run
+over the S&P 1500 takes roughly 1–2 minutes.
 
-### 8. Start the app
+### 7. Start the app
 
 ```bash
 npm run dev
@@ -104,15 +107,19 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ## Daily maintenance
 
-After initial seeding, two scripts keep data fresh:
+One script keeps both research signals and the screener's price snapshot fresh:
 
 ```bash
-# After market close — updates prices and market caps
-npx tsx scripts/refresh-prices.ts
-
-# After refresh-prices — recomputes all factor scores
 npx tsx scripts/compute-scores.ts
 ```
+
+Run it once a day (after market close is reasonable, though Yahoo Finance has no rate limit
+forcing a specific time). It's safe to re-run — every write is an idempotent upsert, so a
+crashed or re-triggered run never duplicates data. A ticker whose Yahoo Finance fetch fails
+(after 3 retries) is simply skipped for that day; it keeps its last successful values rather
+than being overwritten with nulls.
+
+In production this should run on a schedule — see **Deployment** below.
 
 ---
 
@@ -123,22 +130,26 @@ npx tsx scripts/compute-scores.ts
 | Value | P/E (TTM), EV/EBITDA, P/FCF, P/B |
 | Quality | ROIC, Gross Margin, Operating Margin, Revenue Stability |
 | Growth | Revenue Growth (YoY), EPS Growth (YoY), FCF Growth (YoY), Revenue CAGR (3yr) |
-| Momentum | 12-1 Month Return, 1-Month Return, Sector-Relative Momentum |
+| Momentum | 12-1 Mo Return (40%), 3-1 Mo Return (20%), Risk-Adjusted Momentum (20%), Trend Consistency (20%) |
 | Financial Health | Net Debt/EBITDA, Interest Coverage, Current Ratio |
 
-Sector overrides apply for Financials (sector code 40) and Real Estate (60). See `src/lib/factors/definitions.ts`.
+Momentum is the one weighted factor — every other factor is an equal-weighted mean of its
+sub-metrics. It's also all-or-nothing: a ticker needs 253+ daily price points (a full trailing
+252-trading-day window) or every momentum sub-metric is `null` rather than partially computed.
+
+Sector overrides apply for Financials (sector code 40) and Real Estate (60). See
+`src/lib/factors/definitions.ts`.
 
 ---
 
 ## Data sources
 
-| Data | Source | Rate limit |
+| Data | Source | Notes |
 |---|---|---|
-| S&P 500 universe | FMP `/v3/sp500_constituent` | 1 request |
+| S&P 500 universe | FMP `/v3/sp500_constituent` | 1 request, one-time |
 | S&P 400/600 universe | Static CSVs from iShares | None |
 | Quarterly financials | SEC EDGAR XBRL API | 10 req/sec, no daily limit |
-| Historical prices | Tiingo EOD API | 50/hour, 1,000/day (free tier) |
-| Daily price refresh | Finnhub batch quote | Free tier sufficient |
+| Live quote + price history | Yahoo Finance (`yahoo-finance2`) | No API key, no documented hard rate limit; unofficial wrapper around undocumented endpoints — treat as best-effort, not SLA-backed |
 
 ---
 
@@ -149,5 +160,13 @@ Set these environment variables in the Vercel dashboard:
 | Variable | Required at runtime | Notes |
 |---|---|---|
 | `DATABASE_URL` | Yes | Use the transaction pooler URL (port 6543) |
-| `FINNHUB_TOKEN` | For daily refresh cron | Not needed for Next.js API routes |
-| `TIINGO_TOKEN` | For initial seeding only | Not needed at runtime |
+| `EDGAR_USER_AGENT` | For fundamentals ingestion only | Not needed by the Next.js app itself |
+
+No market-data API key is required — Yahoo Finance needs none.
+
+**`scripts/compute-scores.ts` does not run on Vercel by itself.** Vercel only executes code in
+response to HTTP requests (or on a Vercel Cron schedule hitting a route); it does not run
+standalone Node scripts the way `npx tsx` does locally. Before relying on this in production,
+wire the batch job to a scheduled Vercel Cron job calling an API route, or run it from an
+external scheduler (GitHub Actions, a small VM, etc.) against the same `DATABASE_URL`. See the
+project's `CLAUDE.md` for the planned approach.

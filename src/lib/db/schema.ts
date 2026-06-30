@@ -51,8 +51,12 @@ export const securities = pgTable(
 
 // ---------------------------------------------------------------------------
 // prices
-// Daily EOD price history from FMP. adjClose is used for return calculations
-// to correctly handle splits and dividends.
+// One row per ticker per day — a daily market-cap/screener snapshot written by
+// scripts/compute-scores.ts from Yahoo Finance, not a full price history table.
+// Live quotes and chart history are fetched from Yahoo Finance on demand
+// (src/lib/yahoo-finance.ts) and never stored here. adjClose mirrors close
+// (already split/dividend-adjusted at the source) and is kept for schema
+// compatibility with older rows seeded before this table's role changed.
 // ---------------------------------------------------------------------------
 export const prices = pgTable(
   "prices",
@@ -70,8 +74,10 @@ export const prices = pgTable(
   },
   (t) => [
     primaryKey({ columns: [t.ticker, t.date] }),
-    // Momentum metrics (return_12_1, return_1m) fetch the N most recent rows
-    // for a ticker. Index supports the equality-on-ticker, scan-by-date pattern.
+    // Supports the equality-on-ticker, scan-by-date pattern used by getScreener()'s
+    // latest-close lookup. scripts/compute-scores.ts is the only writer — one row
+    // per ticker per day (a market-cap/screener snapshot, not full history; live
+    // quotes and chart history come from Yahoo Finance on demand, not this table).
     index("prices_ticker_date_idx").on(t.ticker, t.date),
   ]
 );
