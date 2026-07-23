@@ -203,8 +203,16 @@ export function buildTtmMetrics(
   const priorYear = w1.length >= 4 ? buildWindow(w1, cfSliceForIncome(w1)) : null;
   const threeYearAgo = w2.length >= 4 ? buildWindow(w2, cfSliceForIncome(w2)) : null;
 
-  // Balance sheet: most recent quarterly snapshot only
-  const bs = balanceRows[0] ?? null;
+  // Balance sheet: most recent quarterly snapshot that actually carries balance
+  // data. Some rows are stub entries keyed only to the SEC filing's cover-page
+  // share-count date (sharesOutstandingCover), which lands a few weeks after the
+  // real period end and would otherwise win "most recent by period_end" while
+  // leaving every other field null. Skip those and take the first row with real
+  // financials.
+  const bs =
+    balanceRows.find(
+      (r) => r.totalAssets != null || r.totalEquity != null || r.currentAssets != null,
+    ) ?? null;
 
   const marketCap =
     latestPrice != null && sharesOutstanding != null
@@ -271,7 +279,7 @@ export async function computeTtm(ticker: string): Promise<TtmMetrics> {
           ),
         )
         .orderBy(desc(balanceSheets.periodEnd))
-        .limit(1),
+        .limit(4), // headroom for buildTtmMetrics to skip cover-page-only stub rows
 
       db
         .select()

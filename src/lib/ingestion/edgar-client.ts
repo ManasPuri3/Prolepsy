@@ -146,12 +146,29 @@ export const XBRL_CONCEPT_PRIORITIES: Record<string, string[]> = {
     "DepreciationAndAmortization",
     "Depreciation",
   ],
+
+  // Point-in-time share count as of the filing's cover-page date (dei namespace,
+  // not us-gaap). This is the correct input for market cap — see the schema.ts
+  // comment on balanceSheets.sharesOutstandingCover for why sharesDiluted (a
+  // weighted average over the reporting quarter) is the wrong concept for that
+  // purpose. A required disclosure on every 10-Q/10-K cover page, so coverage
+  // should be broad. Always a snapshot fact (no `start` date), so it's routed
+  // through extractFacts' snapshot path — no dechaining, no NON_ADDITIVE_METRICS
+  // entry needed.
+  sharesOutstandingCover: ["EntityCommonStockSharesOutstanding"],
 };
 
 // Which unit key to read for each metric
 const UNIT_TYPE: Record<string, string> = {
   epsDiluted: "USD/shares",
   sharesDiluted: "shares",
+  sharesOutstandingCover: "shares",
+};
+
+// Which XBRL namespace each concept lives in. Defaults to us-gaap/ifrs-full
+// (financial-statement concepts); dei holds cover-page/entity-level facts.
+const CONCEPT_NAMESPACE: Record<string, "dei"> = {
+  sharesOutstandingCover: "dei",
 };
 
 // ---------------------------------------------------------------------------
@@ -181,6 +198,23 @@ function daysBetween(start: string, end: string): number {
 // A genuine Q1 runs ~89 days; a YTD H1 runs ~181 days. The gap is wide.
 const YTD_THRESHOLD_DAYS = 130;
 
+// Concepts that represent a per-period AVERAGE or RATIO — weighted-average share
+// counts, per-share earnings — rather than a genuinely additive flow (revenue, net
+// income, cash flow). YTD "dechaining" (standalone = YTD − prevYTD) is only valid
+// for additive flows, where a quarter's contribution really is the arithmetic
+// difference between cumulative totals. Averages are not linear that way: two
+// YTD-average facts of similar magnitude subtract to a near-zero residual, not a
+// meaningful standalone value. This produced values like Micron's diluted share
+// count coming out as "2,000,000" (vs. an actual ~1.14 billion) — H1 and 9M weighted-
+// average share counts are nearly identical, so the subtraction almost fully cancels.
+//
+// EDGAR filers reliably tag a genuine standalone-duration ("3 months ended") fact for
+// these concepts alongside the YTD one (confirmed against raw MU/company-concept data),
+// so the fix is simply: never dechain these — only accept facts whose own reported
+// duration is already a standalone quarter, and drop longer-duration (YTD) facts
+// rather than deriving a value from them.
+const NON_ADDITIVE_METRICS = new Set(["sharesDiluted", "epsDiluted"]);
+
 /**
  * Extract and deduplicate quarterly facts for a single concept, handling the
  * common EDGAR reporting pattern where cash-flow items are published as
@@ -197,15 +231,23 @@ const YTD_THRESHOLD_DAYS = 130;
  * fact before derivation. This preserves current-period data and comparison-period
  * data independently.
  *
- * Chain derivation: within each FY chain sorted by duration ascending,
+ * Chain derivation (additive concepts only — see NON_ADDITIVE_METRICS above):
+ * within each FY chain sorted by duration ascending,
  *   Q1 standalone (~90d)  → value as-is; initializes prevYtdValue
  *   Q2 YTD (~180d)        → standalone = YTD - prevYtdValue; updates prevYtdValue
  *   Q3 YTD (~270d)        → standalone = YTD - prevYtdValue; updates prevYtdValue
  *   FY annual (~365d)     → standalone Q4 = annual - prevYtdValue; maps fp→Q4
+ *
+ * Non-additive concepts skip dechaining entirely: only facts whose own duration is
+ * already ≤130 days are accepted directly. A pure-annual fact (e.g. Q4 derived only
+ * from a 10-K, with no standalone "3 months ended" counterpart filed) yields no
+ * value for that quarter rather than a fabricated one — see buildTtmMetrics' null-
+ * propagation policy, which this mirrors.
  */
 function extractFacts(
   conceptGroup: ConceptGroup,
   unitKey: string,
+  additive: boolean,
 ): PeriodFact[] {
   const raw: RawFact[] = conceptGroup.units[unitKey] ?? [];
 
@@ -266,7 +308,8 @@ function extractFacts(
     });
   }
 
-  // Flow item chains: derive standalone quarterly values from YTD amounts.
+  // Flow item chains: derive standalone quarterly values from YTD amounts
+  // (additive concepts) or accept only already-standalone facts (non-additive).
   for (const fyFacts of byFyStart.values()) {
     // Sort by duration ascending: shorter = earlier quarter in the YTD chain.
     fyFacts.sort(
@@ -275,6 +318,7 @@ function extractFacts(
 
     // prevYtdValue: the cumulative total at the end of the previous step.
     // Standalone Q1 initializes this; each subsequent YTD step updates it.
+    // Unused for non-additive concepts (no dechaining performed).
     let prevYtdValue: number | null = null;
 
     for (const f of fyFacts) {
@@ -286,14 +330,21 @@ function extractFacts(
         // Standalone quarterly (≤130 days). fp reliably identifies the quarter.
         standaloneValue = f.val;
         prevYtdValue = f.val; // Q1 YTD total = Q1 standalone value
-      } else {
-        // YTD cumulative. Q1 standalone must appear first to seed prevYtdValue.
+      } else if (additive) {
+        // YTD cumulative, additive concept. Q1 standalone must appear first
+        // to seed prevYtdValue.
         if (prevYtdValue === null) continue; // chain broken — skip
         standaloneValue = f.val - prevYtdValue;
         prevYtdValue = f.val; // advance to current YTD total
+      } else {
+        // YTD cumulative, non-additive (average/ratio) concept — cannot be
+        // dechained by subtraction (see NON_ADDITIVE_METRICS). Drop it; a
+        // standalone fact for this period, if EDGAR has one, wins instead.
+        continue;
       }
 
-      // fp='FY' from 10-K → derived Q4 standalone (annual - 9M).
+      // fp='FY' from 10-K → derived Q4 standalone (annual - 9M). Only reachable
+      // for additive concepts — non-additive FY facts are always dropped above.
       const effectiveFp = f.fp === "FY" ? "Q4" : f.fp;
       const q = fpToQuarter(effectiveFp);
       if (q === null) continue;
@@ -330,7 +381,11 @@ function resolveByPriority(
   if (!concepts) return { rows: [], concept: null };
 
   const unitKey = UNIT_TYPE[metricKey] ?? "USD";
-  const namespace = facts.facts["us-gaap"] ?? facts.facts["ifrs-full"] ?? {};
+  const additive = !NON_ADDITIVE_METRICS.has(metricKey);
+  const namespace =
+    CONCEPT_NAMESPACE[metricKey] === "dei"
+      ? facts.facts.dei ?? {}
+      : facts.facts["us-gaap"] ?? facts.facts["ifrs-full"] ?? {};
 
   const merged = new Map<string, PeriodFact>();
   let winningConcept: string | null = null;
@@ -338,7 +393,7 @@ function resolveByPriority(
   for (const concept of concepts) {
     const group = namespace[concept];
     if (!group) continue;
-    const rows = extractFacts(group, unitKey);
+    const rows = extractFacts(group, unitKey, additive);
     if (rows.length === 0) continue;
     if (!winningConcept) winningConcept = concept;
     for (const row of rows) {

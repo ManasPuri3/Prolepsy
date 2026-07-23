@@ -156,6 +156,15 @@ export const balanceSheets = pgTable(
     goodwillAndIntangibles: bigint("goodwill_and_intangibles", {
       mode: "number",
     }),
+    // Point-in-time share count from the filing's cover page (dei:EntityCommonStockSharesOutstanding),
+    // "as of" the filing date rather than a weighted average over the period. This is the correct
+    // input for CURRENT market cap — income_statements.sharesDiluted is a weighted average over the
+    // reporting quarter, which understates share count for names with a large recent issuance (e.g.
+    // an all-stock acquisition closing near/after quarter-end) until the average "catches up" a
+    // quarter or two later. Falls back to sharesDiluted in compute-scores.ts when unavailable.
+    sharesOutstandingCover: bigint("shares_outstanding_cover", {
+      mode: "number",
+    }),
     fetchedAt: timestamp("fetched_at", { withTimezone: true }),
   },
   (t) => [

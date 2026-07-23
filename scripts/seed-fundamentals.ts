@@ -136,6 +136,122 @@ type CashFlowRow = typeof cashFlows.$inferInsert;
 const roundBI = (v: number | null | undefined): number | null =>
   v != null ? Math.round(v) : null;
 
+// ---------------------------------------------------------------------------
+// sharesDiluted sanity validation
+//
+// Three magnitude/recency-based checks — general rules, not ticker-specific —
+// that catch SEC filer-side XBRL scale/decimals mistagging. This is a
+// *different* failure mode than the YTD-dechaining bug edgar-client.ts
+// corrects for: dechaining produces erratic, wildly-alternating garbage
+// between quarters, whereas a scale/decimals mistag produces values that are
+// internally smooth and consistent — just off by a constant factor (observed
+// in the wild: some filers report this concept in thousands or millions
+// without the unit being distinguishable from a raw share count; at least one
+// filer mixes scales between quarters within its own history). A missing
+// value is preferable to a plausible-looking but wrong one, so every check
+// here drops data rather than guesses a rescale factor.
+// ---------------------------------------------------------------------------
+
+const MIN_PLAUSIBLE_SHARES = 1_000_000; // no real S&P 1500 constituent has fewer
+// Real mega-cap splits within a 4-year window are common and can be steep (AMZN and
+// GOOG both did 20:1 splits in 2022) — those must clear this bar. Observed filer-side
+// scale bugs are orders of magnitude larger (1,000x-1,000,000x in the cases found), so
+// 100x leaves a wide, safe margin between "real corporate action" and "scale error"
+// without needing to special-case any specific split.
+const MAX_CROSS_QUARTER_RATIO = 100;
+const MAX_STALENESS_DAYS = 450; // ~15 months — one messy/skipped quarter is normal; a longer gap between the newest EDGAR-reported period and the newest one that survives the floor means recent quarters are being systematically dropped, not just one outlier
+// Matches ttm.ts's MAX_QUARTERS (current + priorYear + threeYearAgo + one spare) — the
+// only horizon this data actually feeds into scoring. Scoping validation to this same
+// recent window (rather than a ticker's entire EDGAR history, which for long-lived
+// companies can span 15+ years) is what makes the consistency check safe: a real
+// multi-year-old stock split (e.g. Apple's 2020 4:1, or older pre-2014 splits) looks
+// identical to a scale bug when compared against ancient history, but is invisible
+// within a ~4-year lookback — which is also the only span the product ever reads.
+const RECENT_QUARTERS_WINDOW = 16;
+
+function daysBetween(a: string, b: string): number {
+  return Math.abs(new Date(b).getTime() - new Date(a).getTime()) / (1000 * 60 * 60 * 24);
+}
+
+function validateSharesDiluted(
+  ticker: string,
+  sharesDilutedFull: Map<string, PeriodFact>,
+): Map<string, PeriodFact> {
+  // Scope to the recent window before running any check — see RECENT_QUARTERS_WINDOW.
+  const sharesDiluted = new Map(
+    [...sharesDilutedFull.entries()]
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .slice(0, RECENT_QUARTERS_WINDOW),
+  );
+
+  // Check 1 — absolute floor: drop any single quarter below the plausible minimum.
+  const floored = new Map(
+    [...sharesDiluted.entries()].filter(([periodEnd, fact]) => {
+      if (fact.value < MIN_PLAUSIBLE_SHARES) {
+        console.warn(
+          `  [flagged] ${ticker}: sharesDiluted ${fact.value.toLocaleString()} for ${periodEnd} ` +
+            `is below the plausible floor (${MIN_PLAUSIBLE_SHARES.toLocaleString()}) — dropped.`,
+        );
+        return false;
+      }
+      return true;
+    }),
+  );
+
+  // Check 2 — staleness: if the newest surviving (post-floor) quarter is much
+  // older than the newest quarter EDGAR reports *any* value for (regardless of
+  // validity), that means recent quarters are being systematically dropped —
+  // e.g. a filer switched scale/decimals tagging partway through its history
+  // and never reverted. A pre-switch survivor isn't "current" data; using it
+  // as if it were is the exact "plausible-looking but wrong" failure mode this
+  // validator exists to prevent, so drop the whole series instead.
+  const allPeriods = [...sharesDiluted.keys()].sort();
+  const survivingPeriods = [...floored.keys()].sort();
+  if (allPeriods.length > 0 && survivingPeriods.length > 0) {
+    const newestOverall = allPeriods[allPeriods.length - 1];
+    const newestSurviving = survivingPeriods[survivingPeriods.length - 1];
+    const gapDays = daysBetween(newestSurviving, newestOverall);
+    if (gapDays > MAX_STALENESS_DAYS) {
+      console.warn(
+        `  [FLAGGED FOR REVIEW] ${ticker}: newest valid sharesDiluted quarter (${newestSurviving}) ` +
+          `is ${Math.round(gapDays)} days older than the newest EDGAR-reported period (${newestOverall}) ` +
+          `— recent quarters are being systematically dropped, likely an ongoing filer-side scale change. ` +
+          `Nulled entire series rather than use stale data as current.`,
+      );
+      return new Map();
+    }
+  }
+
+  // Check 3 — cross-quarter consistency: a real company's own share count
+  // doesn't swing by more than MAX_CROSS_QUARTER_RATIO within its recent
+  // history. A wider swing means at least one quarter is scaled differently
+  // than the others, and the data alone can't tell us which quarters are the
+  // "good" ones — drop the whole series for this ticker rather than trust any
+  // single value, and surface it distinctly for manual review.
+  const values = [...floored.values()].map((f) => f.value);
+  if (values.length >= 2) {
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    if (min > 0 && max / min > MAX_CROSS_QUARTER_RATIO) {
+      console.warn(
+        `  [FLAGGED FOR REVIEW] ${ticker}: sharesDiluted inconsistent across quarters ` +
+          `(min=${min.toLocaleString()}, max=${max.toLocaleString()}, ratio=${(max / min).toFixed(1)}x) ` +
+          `— likely filer-side XBRL scale/decimals mistagging. Nulled entire series.`,
+      );
+      return new Map();
+    }
+  }
+
+  if (floored.size === 0 && sharesDiluted.size > 0) {
+    console.warn(
+      `  [FLAGGED FOR REVIEW] ${ticker}: every recent sharesDiluted quarter was below the ` +
+        `plausible floor — no usable data in the recent window.`,
+    );
+  }
+
+  return floored;
+}
+
 function buildIncomeRows(
   ticker: string,
   facts: CompanyFacts,
@@ -148,7 +264,7 @@ function buildIncomeRows(
   const interestExpense = resolveMetric(facts, "interestExpense");
   const netIncome      = resolveMetric(facts, "netIncome");
   const epsDiluted     = resolveMetric(facts, "epsDiluted");
-  const sharesDiluted  = resolveMetric(facts, "sharesDiluted");
+  const sharesDiluted  = validateSharesDiluted(ticker, resolveMetric(facts, "sharesDiluted"));
   // D&A for EBITDA derivation — lives in the cash flow section but we need it here
   const dna            = resolveMetric(facts, "depreciationAndAmortization");
 
@@ -210,20 +326,20 @@ function buildBalanceRows(
   const totalEquity       = resolveMetric(facts, "totalEquity");
   const goodwill          = resolveMetric(facts, "goodwill");
   const intangibles       = resolveMetric(facts, "intangibles");
+  // Cover-page "as of" date rarely matches a fiscal quarter-end (e.g. filed ~5
+  // weeks after period close), so it gets its own periodEnd entries in the union
+  // below rather than being force-aligned to a fiscal period.
+  const sharesOutstandingCover = resolveMetric(facts, "sharesOutstandingCover");
 
   const periods = new Set<string>([
     ...totalAssets.keys(),
     ...totalEquity.keys(),
     ...currentAssets.keys(),
+    ...sharesOutstandingCover.keys(),
   ]);
 
   const rows: BalanceRow[] = [];
   for (const periodEnd of periods) {
-    const meta =
-      totalAssets.get(periodEnd) ??
-      totalEquity.get(periodEnd) ??
-      currentAssets.get(periodEnd)!;
-
     const assets = totalAssets.get(periodEnd)?.value ?? null;
     const gw     = goodwill.get(periodEnd)?.value     ?? null;
     const intg   = intangibles.get(periodEnd)?.value  ?? null;
@@ -251,6 +367,13 @@ function buildBalanceRows(
       bookValuePerShare:      null, // derived in compute layer from totalEquity / shares
       tangibleBookValue:      roundBI(tbv),
       goodwillAndIntangibles: roundBI(gwAndIntg),
+      // Same absolute floor as sharesDiluted (see MIN_PLAUSIBLE_SHARES) — cheap
+      // protection against the same class of filer-side scale mistagging on this
+      // concept too, even though it hasn't been observed here yet.
+      sharesOutstandingCover: (() => {
+        const v = sharesOutstandingCover.get(periodEnd)?.value;
+        return v != null && v >= MIN_PLAUSIBLE_SHARES ? roundBI(v) : null;
+      })(),
       fetchedAt,
     });
   }
@@ -360,6 +483,7 @@ async function upsertBalanceRows(rows: BalanceRow[]): Promise<void> {
           totalEquity:            rawSql`EXCLUDED.total_equity`,
           tangibleBookValue:      rawSql`EXCLUDED.tangible_book_value`,
           goodwillAndIntangibles: rawSql`EXCLUDED.goodwill_and_intangibles`,
+          sharesOutstandingCover: rawSql`EXCLUDED.shares_outstanding_cover`,
           fetchedAt:              rawSql`EXCLUDED.fetched_at`,
         },
       });

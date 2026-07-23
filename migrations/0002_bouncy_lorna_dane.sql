@@ -1,0 +1,1 @@
+ALTER TABLE "balance_sheets" ADD COLUMN "shares_outstanding_cover" bigint;

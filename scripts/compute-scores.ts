@@ -322,25 +322,146 @@ async function main() {
 
   // ── sharesOutstanding sync (was refresh-prices.ts step 1) ────────────────
   // Finnhub is gone; Yahoo quotes don't carry share counts either, so this still
-  // comes from the most recent quarterly income statement seeded by seed-fundamentals.ts.
+  // comes from EDGAR data seeded by seed-fundamentals.ts.
+  //
+  // Two candidate sources, in preference order:
+  //   1. balance_sheets.shares_outstanding_cover — the filing's cover-page share
+  //      count, "as of" the filing date. Point-in-time, which is what market cap
+  //      needs.
+  //   2. income_statements.shares_diluted — weighted-average diluted shares over
+  //      the reporting quarter. Correct for EPS, but understates share count for
+  //      names with a large recent issuance (e.g. an all-stock acquisition closing
+  //      near/after quarter-end) until the average "catches up" a quarter or two
+  //      later — this is how Coeur Mining (CDE) showed a ~30% understated market
+  //      cap after its SilverCrest Metals acquisition. Used only when the cover
+  //      figure isn't available, too stale, or fails the cross-check below.
+  //
+  // The cover-page concept turned out to need its own two guards, discovered by
+  // spot-checking real tickers after the first rollout of this preference (both
+  // caught before this code change went live in production):
+  //   - Staleness: some filers simply stop tagging this exact dei concept for years
+  //     (Mastercard's data on EDGAR stops in 2010) while continuing to file normally
+  //     under a different tag/convention. Without a recency check, the "most recent"
+  //     available fact could be over a decade old and get used as if current — the
+  //     data alone gives no signal that anything is wrong. Anything older than 200
+  //     days (over two full quarters of buffer past the ~90-day filing cadence) is
+  //     treated as unavailable.
+  //   - Cross-check against sharesDiluted: staleness alone doesn't catch a single bad
+  //     *recent* filing (PTC Therapeutics' cover-page count dropped 10x in one
+  //     quarter — real reverse split or a filer-side scale slip, indistinguishable
+  //     from the data alone). Two independently-sourced concepts for the same
+  //     underlying reality should stay within a wide but bounded band of each other;
+  //     if they diverge by more than 5x, don't trust the cover figure over the
+  //     already-validated diluted one.
+  //
+  // Sanity guards on top (data-integrity safety net, independent of edgar-client.ts's
+  // own correctness): a single corrupted XBRL concept-resolution can otherwise
+  // propagate straight through to market cap and size-bucket classification with no
+  // signal that anything went wrong (this is exactly how Micron/SanDisk ended up
+  // "small-cap" from a ~2M-share reading instead of ~1.1B). Two independent floors,
+  // applied to whichever source wins:
+  //   1. Absolute floor — no real S&P 1500 constituent has under 1M shares outstanding.
+  //   2. Relative floor — a >10x swing from the last known-good value in one day is a
+  //      parsing artifact, not a real corporate action (even large splits are ≤10:1).
+  //      Only applies once a prior value exists; the first sync for a ticker has
+  //      nothing to compare against and is checked by the absolute floor alone.
   await pgClient`
-    UPDATE securities s
-    SET shares_outstanding = i.shares_diluted
-    FROM (
-      SELECT DISTINCT ON (ticker) ticker, shares_diluted
+    WITH cover AS (
+      SELECT DISTINCT ON (ticker) ticker, shares_outstanding_cover AS shares
+      FROM balance_sheets
+      WHERE period_type = 'quarterly'
+        AND shares_outstanding_cover IS NOT NULL
+        AND shares_outstanding_cover > 0
+        AND period_end >= CURRENT_DATE - INTERVAL '200 days'
+      ORDER BY ticker, period_end DESC
+    ),
+    diluted AS (
+      SELECT DISTINCT ON (ticker) ticker, shares_diluted AS shares
       FROM income_statements
       WHERE period_type = 'quarterly'
         AND shares_diluted IS NOT NULL
         AND shares_diluted > 0
       ORDER BY ticker, period_end DESC
-    ) i
-    WHERE s.ticker = i.ticker
+    ),
+    candidate AS (
+      SELECT
+        COALESCE(cover.ticker, diluted.ticker) AS ticker,
+        CASE
+          WHEN cover.shares IS NOT NULL AND diluted.shares IS NOT NULL
+               AND cover.shares BETWEEN diluted.shares * 0.2 AND diluted.shares * 5
+            THEN cover.shares
+          WHEN cover.shares IS NOT NULL AND diluted.shares IS NULL
+            THEN cover.shares
+          ELSE diluted.shares
+        END AS shares
+      FROM cover FULL OUTER JOIN diluted ON cover.ticker = diluted.ticker
+    )
+    UPDATE securities s
+    SET shares_outstanding = c.shares
+    FROM candidate c
+    WHERE s.ticker = c.ticker
+      AND c.shares >= 1000000
       AND (
         s.shares_outstanding IS NULL
-        OR s.shares_outstanding != i.shares_diluted
+        OR (
+          s.shares_outstanding != c.shares
+          AND c.shares BETWEEN s.shares_outstanding * 0.1 AND s.shares_outstanding * 10
+        )
       )
   `;
   console.log("sharesOutstanding synced from EDGAR");
+
+  const rejectedShares = await pgClient<{ ticker: string; current: string | null; candidate: string }[]>`
+    WITH cover AS (
+      SELECT DISTINCT ON (ticker) ticker, shares_outstanding_cover AS shares
+      FROM balance_sheets
+      WHERE period_type = 'quarterly'
+        AND shares_outstanding_cover IS NOT NULL
+        AND shares_outstanding_cover > 0
+        AND period_end >= CURRENT_DATE - INTERVAL '200 days'
+      ORDER BY ticker, period_end DESC
+    ),
+    diluted AS (
+      SELECT DISTINCT ON (ticker) ticker, shares_diluted AS shares
+      FROM income_statements
+      WHERE period_type = 'quarterly'
+        AND shares_diluted IS NOT NULL
+        AND shares_diluted > 0
+      ORDER BY ticker, period_end DESC
+    ),
+    candidate AS (
+      SELECT
+        COALESCE(cover.ticker, diluted.ticker) AS ticker,
+        CASE
+          WHEN cover.shares IS NOT NULL AND diluted.shares IS NOT NULL
+               AND cover.shares BETWEEN diluted.shares * 0.2 AND diluted.shares * 5
+            THEN cover.shares
+          WHEN cover.shares IS NOT NULL AND diluted.shares IS NULL
+            THEN cover.shares
+          ELSE diluted.shares
+        END AS shares
+      FROM cover FULL OUTER JOIN diluted ON cover.ticker = diluted.ticker
+    )
+    SELECT s.ticker, s.shares_outstanding::text AS current, c.shares::text AS candidate
+    FROM securities s
+    JOIN candidate c ON s.ticker = c.ticker
+    WHERE s.is_active
+      AND c.shares != COALESCE(s.shares_outstanding, -1)
+      AND (
+        c.shares < 1000000
+        OR (
+          s.shares_outstanding IS NOT NULL
+          AND c.shares NOT BETWEEN s.shares_outstanding * 0.1 AND s.shares_outstanding * 10
+        )
+      )
+  `;
+  if (rejectedShares.length > 0) {
+    console.log(
+      `  Rejected ${rejectedShares.length} implausible shares_outstanding update(s) ` +
+        `(kept prior value): ${rejectedShares.slice(0, 15).map((r) => r.ticker).join(", ")}` +
+        `${rejectedShares.length > 15 ? ", ..." : ""}`,
+    );
+  }
 
   // ── Step 1: Universe ──────────────────────────────────────────────────────
   const allSecurities = await loadSecurities();

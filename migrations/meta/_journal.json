@@ -15,6 +15,13 @@
       "when": 1782328403022,
       "tag": "0001_gifted_killraven",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1784085977529,
+      "tag": "0002_bouncy_lorna_dane",
+      "breakpoints": true
     }
   ]
 }
