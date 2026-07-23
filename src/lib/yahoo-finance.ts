@@ -179,3 +179,25 @@ export async function getQuote(
     return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Share count (fallback only — used by compute-scores.ts when EDGAR has no
+// fresh sharesOutstanding for a ticker, e.g. dual-class filers whose XBRL
+// cover-page/diluted-share concepts go dimensioned per class and stop
+// resolving via edgar-client.ts's flat concept extraction)
+// ---------------------------------------------------------------------------
+
+/** Not cached — called for a small, known set of EDGAR-gap tickers, not the whole universe. */
+export async function getSharesOutstanding(
+  ticker: string,
+  opts?: YfFetchOptions,
+): Promise<number | null> {
+  try {
+    return await withRetry(async () => {
+      const q = await yahooFinance.quote(ticker);
+      return q.sharesOutstanding ?? null;
+    }, opts);
+  } catch {
+    return null;
+  }
+}

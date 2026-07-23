@@ -31,7 +31,7 @@ import { buildTtmMetrics } from "@/lib/factors/ttm";
 import { computeRawMetrics, type RawMetrics, type PricePoint } from "@/lib/factors/raw-metrics";
 import { resolvePeerPool, type SizeBucket } from "@/lib/factors/peers";
 import { computeAllFactors } from "@/lib/factors/scores";
-import { getHistoricalPrices, type YfPricePoint } from "@/lib/yahoo-finance";
+import { getHistoricalPrices, getSharesOutstanding, type YfPricePoint } from "@/lib/yahoo-finance";
 import { acquireLock, releaseLock } from "./lock";
 import type { FactorKey } from "@/lib/factors/definitions";
 
@@ -334,7 +334,10 @@ async function main() {
   //      near/after quarter-end) until the average "catches up" a quarter or two
   //      later — this is how Coeur Mining (CDE) showed a ~30% understated market
   //      cap after its SilverCrest Metals acquisition. Used only when the cover
-  //      figure isn't available, too stale, or fails the cross-check below.
+  //      figure isn't available, too stale, or fails the cross-check below. Also
+  //      subject to the same 450-day absolute staleness cutoff as the cover
+  //      concept (see below) — added after Coca-Cola Consolidated (COKE) was found
+  //      carrying a 2019 share count into 2026 with no signal anything was stale.
   //
   // The cover-page concept turned out to need its own two guards, discovered by
   // spot-checking real tickers after the first rollout of this preference (both
@@ -365,6 +368,10 @@ async function main() {
   //      parsing artifact, not a real corporate action (even large splits are ≤10:1).
   //      Only applies once a prior value exists; the first sync for a ticker has
   //      nothing to compare against and is checked by the absolute floor alone.
+  //
+  // A third source (Yahoo Finance quote) covers tickers where EDGAR has neither a
+  // fresh cover-page nor a fresh diluted-share fact at all — see the Yahoo-fallback
+  // block below this query for why and which tickers hit that gap.
   await pgClient`
     WITH cover AS (
       SELECT DISTINCT ON (ticker) ticker, shares_outstanding_cover AS shares
@@ -381,6 +388,7 @@ async function main() {
       WHERE period_type = 'quarterly'
         AND shares_diluted IS NOT NULL
         AND shares_diluted > 0
+        AND period_end >= CURRENT_DATE - INTERVAL '450 days'
       ORDER BY ticker, period_end DESC
     ),
     candidate AS (
@@ -427,6 +435,7 @@ async function main() {
       WHERE period_type = 'quarterly'
         AND shares_diluted IS NOT NULL
         AND shares_diluted > 0
+        AND period_end >= CURRENT_DATE - INTERVAL '450 days'
       ORDER BY ticker, period_end DESC
     ),
     candidate AS (
@@ -460,6 +469,66 @@ async function main() {
       `  Rejected ${rejectedShares.length} implausible shares_outstanding update(s) ` +
         `(kept prior value): ${rejectedShares.slice(0, 15).map((r) => r.ticker).join(", ")}` +
         `${rejectedShares.length > 15 ? ", ..." : ""}`,
+    );
+  }
+
+  // ── sharesOutstanding: Yahoo Finance fallback for tickers EDGAR can't cover ──
+  // Both EDGAR sources above (cover-page, diluted) are flat XBRL concept extraction
+  // (see edgar-client.ts) that doesn't parse dimensional facts. Dual/multi-class
+  // filers (Visa, Berkshire Hathaway, Coca-Cola Consolidated, Hershey, Constellation
+  // Brands, ...) report these specific concepts split per share class rather than as
+  // one aggregate, which reads to us as the concept having simply stopped — some end
+  // up with shares_outstanding permanently NULL (excluded from scoring), others keep
+  // a stale pre-split value for years (COKE carried a 2019, pre-5:1-split count into
+  // 2026, showing as small-cap at a fake ~$1.7B market cap instead of its real ~$12B).
+  //
+  // Rather than teach edgar-client.ts to parse XBRL dimensions (a much larger, riskier
+  // change touching every concept it resolves), fall back to Yahoo Finance's quote
+  // sharesOutstanding — already the market-data source of record for this batch —
+  // for just the tickers where EDGAR has nothing fresh from either source. Same floor
+  // and relative-swing guards as the EDGAR sync apply before writing.
+  const edgarGapTickers = await pgClient<{ ticker: string }[]>`
+    SELECT s.ticker
+    FROM securities s
+    WHERE s.is_active
+      AND NOT EXISTS (
+        SELECT 1 FROM balance_sheets b
+        WHERE b.ticker = s.ticker AND b.period_type = 'quarterly'
+          AND b.shares_outstanding_cover IS NOT NULL AND b.shares_outstanding_cover > 0
+          AND b.period_end >= CURRENT_DATE - INTERVAL '200 days'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM income_statements i
+        WHERE i.ticker = s.ticker AND i.period_type = 'quarterly'
+          AND i.shares_diluted IS NOT NULL AND i.shares_diluted > 0
+          AND i.period_end >= CURRENT_DATE - INTERVAL '450 days'
+      )
+  `;
+
+  if (edgarGapTickers.length > 0) {
+    const currentShares = await pgClient<{ ticker: string; shares_outstanding: string | null }[]>`
+      SELECT ticker, shares_outstanding::text FROM securities
+      WHERE ticker = ANY(${edgarGapTickers.map((r) => r.ticker)})
+    `;
+    const currentMap = new Map(currentShares.map((r) => [r.ticker, r.shares_outstanding ? Number(r.shares_outstanding) : null]));
+
+    const yahooResults = await mapWithConcurrency(edgarGapTickers, PRICE_CONCURRENCY, async ({ ticker }) => {
+      const shares = await getSharesOutstanding(ticker, { retries: PRICE_RETRIES });
+      return { ticker, shares };
+    });
+
+    let updated = 0;
+    for (const { ticker, shares } of yahooResults) {
+      if (shares == null || shares < 1_000_000) continue;
+      const prior = currentMap.get(ticker) ?? null;
+      if (prior != null && (shares < prior * 0.1 || shares > prior * 10)) continue; // same relative guard as EDGAR sync
+      if (prior === shares) continue;
+      await pgClient`UPDATE securities SET shares_outstanding = ${shares} WHERE ticker = ${ticker}`;
+      updated++;
+    }
+    console.log(
+      `  Yahoo fallback: ${updated}/${edgarGapTickers.length} shares_outstanding filled/corrected ` +
+        `for tickers with no fresh EDGAR share data (${edgarGapTickers.map((r) => r.ticker).join(", ")})`,
     );
   }
 
