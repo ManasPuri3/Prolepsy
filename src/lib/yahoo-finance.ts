@@ -31,9 +31,12 @@ export type YfQuote = {
   changePct: number;
 };
 
+export type YfSplitEvent = { date: string; numerator: number; denominator: number };
+
 export type YfHistory = {
-  points: YfPricePoint[]; // ascending date order
-  quote:  YfQuote | null; // derived from chart() meta; null if meta lacked the needed fields
+  points: YfPricePoint[];    // ascending date order
+  quote:  YfQuote | null;    // derived from chart() meta; null if meta lacked the needed fields
+  splits: YfSplitEvent[];    // stock splits within the fetched window, ascending date order
 };
 
 export type YfFetchOptions = { retries?: number };
@@ -91,7 +94,18 @@ async function fetchHistoryUncached(ticker: string): Promise<YfHistory> {
   const period1 = new Date(period2);
   period1.setFullYear(period1.getFullYear() - 5);
 
-  const result = await yahooFinance.chart(ticker, { period1, period2, interval: "1d" });
+  const result = await yahooFinance.chart(ticker, {
+    period1,
+    period2,
+    interval: "1d",
+    // "split" costs nothing extra on this same request — used by compute-scores.ts
+    // to catch a corporate action that happened after the last EDGAR filing's
+    // period_end but before today, which would otherwise leave a pre-split share
+    // count paired against an already-split-adjusted live price (Mueller
+    // Industries' 2026-07-01 2:1 split understated its market cap by exactly 2x
+    // until this was added).
+    events: "split",
+  });
 
   // Prefer split/dividend-adjusted close (matches this codebase's prior convention of
   // always using adjusted close for both display and return calculations) — Yahoo's
@@ -128,7 +142,15 @@ async function fetchHistoryUncached(ticker: string): Promise<YfHistory> {
     };
   }
 
-  return { points, quote };
+  const splits: YfSplitEvent[] = (result.events?.splits ?? [])
+    .map((s) => ({
+      date:        s.date.toISOString().slice(0, 10),
+      numerator:   s.numerator,
+      denominator: s.denominator,
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  return { points, quote, splits };
 }
 
 /** ~5 years of daily OHLCV, ascending date order, plus a quote derived from the same request. */
@@ -145,7 +167,7 @@ export async function getHistoricalPrices(
     historyCache.set(ticker, { value, fetchedAt: now });
     return value;
   } catch {
-    return { points: [], quote: null };
+    return { points: [], quote: null, splits: [] };
   }
 }
 

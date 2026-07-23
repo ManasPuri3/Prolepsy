@@ -31,7 +31,7 @@ import { buildTtmMetrics } from "@/lib/factors/ttm";
 import { computeRawMetrics, type RawMetrics, type PricePoint } from "@/lib/factors/raw-metrics";
 import { resolvePeerPool, type SizeBucket } from "@/lib/factors/peers";
 import { computeAllFactors } from "@/lib/factors/scores";
-import { getHistoricalPrices, getSharesOutstanding, type YfPricePoint } from "@/lib/yahoo-finance";
+import { getHistoricalPrices, getSharesOutstanding, type YfPricePoint, type YfSplitEvent } from "@/lib/yahoo-finance";
 import { acquireLock, releaseLock } from "./lock";
 import type { FactorKey } from "@/lib/factors/definitions";
 
@@ -78,6 +78,10 @@ function sizeBucketFromMarketCap(marketCap: number): SizeBucket {
   if (marketCap >= 10_000_000_000) return "large";
   if (marketCap >= 2_000_000_000) return "mid";
   return "small";
+}
+
+function daysSince(isoDate: string): number {
+  return (Date.now() - new Date(isoDate).getTime()) / (1000 * 60 * 60 * 24);
 }
 
 /** Run `fn` over `items` with at most `limit` in flight at once. */
@@ -205,14 +209,16 @@ async function fetchFundamentals(tickers: string[]): Promise<{
 // ---------------------------------------------------------------------------
 
 type PriceFetchResult = {
-  priceMap:       Map<string, PricePoint[]>;   // DESC by date — raw-metrics.ts convention
-  latestPointMap: Map<string, YfPricePoint>;   // most recent point — market cap + snapshot write
+  priceMap:       Map<string, PricePoint[]>;    // DESC by date — raw-metrics.ts convention
+  latestPointMap: Map<string, YfPricePoint>;    // most recent point — market cap + snapshot write
+  splitMap:       Map<string, YfSplitEvent[]>;  // splits within the fetched window, ascending
   failed:         Set<string>;
 };
 
 async function fetchAllPriceHistory(tickers: string[]): Promise<PriceFetchResult> {
   const priceMap       = new Map<string, PricePoint[]>();
   const latestPointMap = new Map<string, YfPricePoint>();
+  const splitMap       = new Map<string, YfSplitEvent[]>();
   const failed         = new Set<string>();
 
   let done = 0;
@@ -234,10 +240,50 @@ async function fetchAllPriceHistory(tickers: string[]): Promise<PriceFetchResult
       .map((p) => ({ date: p.date, close: p.close }));
     priceMap.set(ticker, descending);
     latestPointMap.set(ticker, history.points[history.points.length - 1]);
+    if (history.splits.length > 0) splitMap.set(ticker, history.splits);
   });
   process.stdout.write("\n");
 
-  return { priceMap, latestPointMap, failed };
+  return { priceMap, latestPointMap, splitMap, failed };
+}
+
+/**
+ * Fetch Yahoo Finance's live sharesOutstanding for `tickers` and write it to
+ * `securities` under the same floor/relative-swing guards used by the EDGAR
+ * sync. If `secMap` is passed, corrected values are also written into it in
+ * place so already-loaded-into-memory downstream steps (size-bucket
+ * reassignment, raw-metrics/TTM) see the correction without a re-read.
+ */
+async function applyYahooSharesFallback(
+  tickers: string[],
+  secMap?: Map<string, Security>,
+): Promise<number> {
+  if (tickers.length === 0) return 0;
+
+  const currentShares = await pgClient<{ ticker: string; shares_outstanding: string | null }[]>`
+    SELECT ticker, shares_outstanding::text FROM securities WHERE ticker = ANY(${tickers})
+  `;
+  const currentMap = new Map(
+    currentShares.map((r) => [r.ticker, r.shares_outstanding ? Number(r.shares_outstanding) : null]),
+  );
+
+  const yahooResults = await mapWithConcurrency(tickers, PRICE_CONCURRENCY, async (ticker) => {
+    const shares = await getSharesOutstanding(ticker, { retries: PRICE_RETRIES });
+    return { ticker, shares };
+  });
+
+  let updated = 0;
+  for (const { ticker, shares } of yahooResults) {
+    if (shares == null || shares < 1_000_000) continue;
+    const prior = currentMap.get(ticker) ?? null;
+    if (prior != null && (shares < prior * 0.1 || shares > prior * 10)) continue; // same relative guard as EDGAR sync
+    if (prior === shares) continue;
+    await pgClient`UPDATE securities SET shares_outstanding = ${shares} WHERE ticker = ${ticker}`;
+    const sec = secMap?.get(ticker);
+    if (sec) sec.sharesOutstanding = shares;
+    updated++;
+  }
+  return updated;
 }
 
 // ---------------------------------------------------------------------------
@@ -506,29 +552,11 @@ async function main() {
   `;
 
   if (edgarGapTickers.length > 0) {
-    const currentShares = await pgClient<{ ticker: string; shares_outstanding: string | null }[]>`
-      SELECT ticker, shares_outstanding::text FROM securities
-      WHERE ticker = ANY(${edgarGapTickers.map((r) => r.ticker)})
-    `;
-    const currentMap = new Map(currentShares.map((r) => [r.ticker, r.shares_outstanding ? Number(r.shares_outstanding) : null]));
-
-    const yahooResults = await mapWithConcurrency(edgarGapTickers, PRICE_CONCURRENCY, async ({ ticker }) => {
-      const shares = await getSharesOutstanding(ticker, { retries: PRICE_RETRIES });
-      return { ticker, shares };
-    });
-
-    let updated = 0;
-    for (const { ticker, shares } of yahooResults) {
-      if (shares == null || shares < 1_000_000) continue;
-      const prior = currentMap.get(ticker) ?? null;
-      if (prior != null && (shares < prior * 0.1 || shares > prior * 10)) continue; // same relative guard as EDGAR sync
-      if (prior === shares) continue;
-      await pgClient`UPDATE securities SET shares_outstanding = ${shares} WHERE ticker = ${ticker}`;
-      updated++;
-    }
+    const tickers = edgarGapTickers.map((r) => r.ticker);
+    const updated = await applyYahooSharesFallback(tickers);
     console.log(
-      `  Yahoo fallback: ${updated}/${edgarGapTickers.length} shares_outstanding filled/corrected ` +
-        `for tickers with no fresh EDGAR share data (${edgarGapTickers.map((r) => r.ticker).join(", ")})`,
+      `  Yahoo fallback: ${updated}/${tickers.length} shares_outstanding filled/corrected ` +
+        `for tickers with no fresh EDGAR share data (${tickers.join(", ")})`,
     );
   }
 
@@ -541,8 +569,29 @@ async function main() {
 
   // ── Step 3: Price history from Yahoo Finance (whole universe up front) ────
   console.log(`Fetching price history (concurrency ${PRICE_CONCURRENCY}, retries ${PRICE_RETRIES})...`);
-  const { priceMap, latestPointMap, failed: failedTickers } = await fetchAllPriceHistory(activeTickers);
+  const { priceMap, latestPointMap, splitMap, failed: failedTickers } = await fetchAllPriceHistory(activeTickers);
   console.log(`  Succeeded: ${activeTickers.length - failedTickers.size}  Failed: ${failedTickers.size}`);
+
+  // ── sharesOutstanding: Yahoo Finance fallback for a recent stock split ────
+  // A split can land between a company's last EDGAR filing (which the sync above
+  // already treats as "fresh") and today, and Yahoo's price is always already
+  // split-adjusted — pairing a pre-split EDGAR share count with an already-
+  // adjusted price silently understates market cap by the split ratio. Caught via
+  // Mueller Industries (MLI): a 2:1 split on 2026-07-01 wasn't reflected until its
+  // next quarterly filing, understating its market cap by exactly 2x in the
+  // meantime. `events: "split"` comes free on the price-history request above, so
+  // this only costs an extra Yahoo call for tickers that actually had one.
+  // 200-day window matches the cover-page staleness cutoff used above.
+  const recentSplitTickers = [...splitMap.entries()]
+    .filter(([, splits]) => splits.some((s) => daysSince(s.date) <= 200))
+    .map(([ticker]) => ticker);
+  if (recentSplitTickers.length > 0) {
+    const updated = await applyYahooSharesFallback(recentSplitTickers, secMap);
+    console.log(
+      `  Yahoo fallback: ${updated}/${recentSplitTickers.length} shares_outstanding corrected ` +
+        `for tickers with a split in the last 200 days (${recentSplitTickers.join(", ")})`,
+    );
+  }
 
   // ── Size bucket reassignment (was refresh-prices.ts step 4) ───────────────
   // Mutates secMap in place so today's peer-pool grouping uses the fresh bucket,
