@@ -11,6 +11,9 @@
  * no factor_scores row, no price snapshot — so it simply falls through to its last successful
  * day's data rather than being overwritten with nulls.
  *
+ * Retention: after the upserts, factor_scores/prices rows older than RETENTION_DAYS are deleted
+ * (each ticker's newest row is always kept) — see src/lib/db/retention.ts.
+ *
  * Idempotent: every upsert is keyed so re-running this script (e.g. after a crash) is always
  * safe — that's the resume story; there's no separate checkpoint/resume state.
  *
@@ -34,6 +37,7 @@ import { computeAllFactors } from "@/lib/factors/scores";
 import { getHistoricalPrices, getSharesOutstanding, type YfPricePoint, type YfSplitEvent } from "@/lib/yahoo-finance";
 import { acquireLock, releaseLock } from "./lock";
 import type { FactorKey } from "@/lib/factors/definitions";
+import { pruneHistory, RETENTION_DAYS } from "@/lib/db/retention";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -740,6 +744,12 @@ async function main() {
   }));
 
   await Promise.all([upsertScores(scoreRows), upsertPriceSnapshots(snapshotRows)]);
+
+  // ── Retention: drop snapshots older than RETENTION_DAYS ───────────────────
+  // Runs only after today's upserts succeeded. Readers only use the latest snapshot, and each
+  // ticker's newest row is always kept — see src/lib/db/retention.ts.
+  console.log(`\nRetention (${RETENTION_DAYS} days)`);
+  await pruneHistory(pgClient, TODAY, { log: (m) => console.log(`  ${m}`) });
 
   // ── Summary ────────────────────────────────────────────────────────────────
   console.log(`\nScoring summary`);

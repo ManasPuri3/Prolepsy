@@ -465,6 +465,9 @@ No minimum completeness floor — the value is surfaced directly in the UI.
    b. For each factor, apply sector overrides + weights, compute percentiles, aggregate
    c. Upsert into factor_scores with today's date
 7. Upsert today's price snapshot (one row per successful ticker) into `prices`
+7b. Retention: delete `factor_scores` / `prices` rows older than 7 days, always keeping each
+   ticker's newest row (`src/lib/db/retention.ts`). Readers only use the latest snapshot;
+   unbounded daily history is what pushed the DB past the Supabase Free quota.
 8. Log: processed/succeeded/failed counts, elapsed time, completion timestamp,
    peer groups used, missing data rate by sector
 
