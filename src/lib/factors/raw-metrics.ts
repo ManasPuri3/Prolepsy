@@ -85,6 +85,36 @@ function computeRevenueStability(
 }
 
 /**
+ * Daily returns smaller than this in magnitude count as flat (neither up nor down).
+ * Yahoo's adjusted closes are float32-precision (~6e-8 relative per step) and the rounding
+ * differs between requests, so a zero total-return day — an unchanged close, or an ex-dividend
+ * day whose price drop equals the dividend (GNTX 2026-01-07) — can come out as ±1–3 float32
+ * steps (~1.8e-7) and flip between "up" and "not up" from one run to the next. The smallest real
+ * move in the universe (one cent on NVR at ~$8,100) is ~1.2e-6, comfortably above this.
+ */
+export const FLAT_RETURN_EPS = 5e-7;
+
+/**
+ * The batch's reference trading session: the most common latest-price date across tickers
+ * (ties → the later date). A ticker whose newest valid close is older than this has a stale
+ * tail (e.g. Yahoo returning null closes for recent sessions) and must not have momentum
+ * computed as of that older date — see momentumPriceSeries().
+ */
+export function referenceSessionDate(latestDates: Iterable<string>): string | null {
+  const counts = new Map<string, number>();
+  for (const d of latestDates) counts.set(d, (counts.get(d) ?? 0) + 1);
+  let best: string | null = null, bestN = 0;
+  for (const [d, n] of counts) if (n > bestN || (n === bestN && best != null && d > best)) { best = d; bestN = n; }
+  return best;
+}
+
+/** Price series for momentum: the series itself when current, else [] (momentum → null). */
+export function momentumPriceSeries(prices: PricePoint[], referenceDate: string | null): PricePoint[] {
+  if (referenceDate == null || prices.length === 0) return prices;
+  return prices[0].date >= referenceDate ? prices : [];
+}
+
+/**
  * Price at approximately N trading days ago.
  * prices must be sorted DESC by date (index 0 = most recent).
  * Returns null when the array is shorter than n+1 elements.
@@ -231,7 +261,7 @@ export function computeRawMetrics(
     // Rewards companies whose gains came smoothly rather than via a few volatile spikes.
     trend_consistency =
       dailyReturns.length > 0
-        ? dailyReturns.filter((r) => r > 0).length / dailyReturns.length
+        ? dailyReturns.filter((r) => r > FLAT_RETURN_EPS).length / dailyReturns.length
         : null;
   }
 

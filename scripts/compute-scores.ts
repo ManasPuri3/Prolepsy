@@ -31,7 +31,7 @@ import {
   factorScores,
 } from "@/lib/db/schema";
 import { buildTtmMetrics } from "@/lib/factors/ttm";
-import { computeRawMetrics, type RawMetrics, type PricePoint } from "@/lib/factors/raw-metrics";
+import { computeRawMetrics, momentumPriceSeries, referenceSessionDate, type RawMetrics, type PricePoint } from "@/lib/factors/raw-metrics";
 import { resolvePeerPool, type SizeBucket } from "@/lib/factors/peers";
 import { computeAllFactors } from "@/lib/factors/scores";
 import { getHistoricalPrices, getSharesOutstanding, type YfPricePoint, type YfSplitEvent } from "@/lib/yahoo-finance";
@@ -617,6 +617,16 @@ async function main() {
   }
   console.log(`  Size bucket changes: ${bucketChanges}`);
 
+  // ── Momentum as-of guard ─────────────────────────────────────────────────
+  // Yahoo sometimes returns null closes for a ticker's most recent sessions (seen right after
+  // SNDK's 2026-11-20 split); dropping those nulls would silently compute momentum as of an
+  // older date. Such tickers get null momentum today instead (completeness 0 → "insufficient").
+  const referenceDate = referenceSessionDate([...latestPointMap.values()].map((p) => p.date));
+  const staleMomentum = [...priceMap.entries()]
+    .filter(([, p]) => momentumPriceSeries(p, referenceDate).length === 0)
+    .map(([t, p]) => `${t}@${p[0]?.date}`);
+  console.log(`  Reference session: ${referenceDate} | stale price tail (momentum nulled): ${staleMomentum.length}${staleMomentum.length ? ` (${staleMomentum.slice(0, 20).join(", ")}${staleMomentum.length > 20 ? ", ..." : ""})` : ""}`);
+
   // ── Step 2 & raw metrics: fundamentals in DB batches, combined with Yahoo prices ──
   const allRawMetrics = new Map<string, RawMetrics | null>();
   const missingTtmTickers: string[] = [];
@@ -652,7 +662,7 @@ async function main() {
         continue;
       }
 
-      allRawMetrics.set(ticker, computeRawMetrics(ttm, tickerPrices));
+      allRawMetrics.set(ticker, computeRawMetrics(ttm, momentumPriceSeries(tickerPrices, referenceDate)));
     }
 
     processed += batchTickers.length;
