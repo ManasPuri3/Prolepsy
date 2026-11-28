@@ -28,9 +28,13 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "fs";
-import { and, eq, gt, inArray, isNotNull, sql as rawSql } from "drizzle-orm";
+import { gunzipSync, gzipSync } from "zlib";
+import { and, desc, eq, gt, isNotNull, sql as rawSql } from "drizzle-orm";
 import { db, sql } from "@/lib/db/client";
-import { securities, incomeStatements, balanceSheets, cashFlows } from "@/lib/db/schema";
+import { securities, prices, incomeStatements, balanceSheets, cashFlows } from "@/lib/db/schema";
+import { buildTtmMetrics } from "@/lib/factors/ttm";
+import { computeRawMetrics } from "@/lib/factors/raw-metrics";
+import { RECENT_QUARTERS_WINDOW, sharesPreservePeriods } from "@/lib/ingestion/shares-window";
 import {
   fetchCompanyFacts,
   resolveMetric,
@@ -56,6 +60,22 @@ const force = args.includes("--force");
 const refreshDays = parseInt(
   args.find((a) => a.startsWith("--refresh-days="))?.split("=")[1] ?? "30",
 );
+// --dry-run: fetch EDGAR + build rows exactly as a real run would, then diff against the DB
+// and preview the resulting TTM metrics — never upserts (and the session is set read-only).
+const dryRun = args.includes("--dry-run");
+const dryRunOut = args.find((a) => a.startsWith("--dry-run-out="))?.split("=")[1];
+// --facts-cache=<dir>: save each downloaded companyfacts JSON (gzip) and reuse it when present,
+// so a real import can apply exactly the data a preceding --dry-run previewed.
+const factsCacheDir = args.find((a) => a.startsWith("--facts-cache="))?.slice("--facts-cache=".length);
+
+async function loadCompanyFacts(cik: string): Promise<CompanyFacts | null> {
+  if (!factsCacheDir) return fetchCompanyFacts(cik);
+  const file = `${factsCacheDir}/CIK${cik.replace(/\D/g, "").padStart(10, "0")}.json.gz`;
+  if (existsSync(file)) return JSON.parse(gunzipSync(readFileSync(file)).toString("utf8")) as CompanyFacts;
+  const facts = await fetchCompanyFacts(cik);
+  if (facts) { mkdirSync(factsCacheDir, { recursive: true }); writeFileSync(file, gzipSync(JSON.stringify(facts))); }
+  return facts;
+}
 
 // ---------------------------------------------------------------------------
 // Lock file — prevents concurrent runs that would waste API quota
@@ -160,14 +180,6 @@ const MIN_PLAUSIBLE_SHARES = 1_000_000; // no real S&P 1500 constituent has fewe
 // without needing to special-case any specific split.
 const MAX_CROSS_QUARTER_RATIO = 100;
 const MAX_STALENESS_DAYS = 450; // ~15 months — one messy/skipped quarter is normal; a longer gap between the newest EDGAR-reported period and the newest one that survives the floor means recent quarters are being systematically dropped, not just one outlier
-// Matches ttm.ts's MAX_QUARTERS (current + priorYear + threeYearAgo + one spare) — the
-// only horizon this data actually feeds into scoring. Scoping validation to this same
-// recent window (rather than a ticker's entire EDGAR history, which for long-lived
-// companies can span 15+ years) is what makes the consistency check safe: a real
-// multi-year-old stock split (e.g. Apple's 2020 4:1, or older pre-2014 splits) looks
-// identical to a scale bug when compared against ancient history, but is invisible
-// within a ~4-year lookback — which is also the only span the product ever reads.
-const RECENT_QUARTERS_WINDOW = 16;
 
 function daysBetween(a: string, b: string): number {
   return Math.abs(new Date(b).getTime() - new Date(a).getTime()) / (1000 * 60 * 60 * 24);
@@ -256,7 +268,7 @@ function buildIncomeRows(
   ticker: string,
   facts: CompanyFacts,
   fetchedAt: Date,
-): IncomeRow[] {
+): { rows: IncomeRow[]; preserveShares: Set<string> } {
   const revenue        = resolveMetric(facts, "revenue");
   const costOfRevenue  = resolveMetric(facts, "costOfRevenue");
   const grossProfit    = resolveMetric(facts, "grossProfit");
@@ -264,7 +276,8 @@ function buildIncomeRows(
   const interestExpense = resolveMetric(facts, "interestExpense");
   const netIncome      = resolveMetric(facts, "netIncome");
   const epsDiluted     = resolveMetric(facts, "epsDiluted");
-  const sharesDiluted  = validateSharesDiluted(ticker, resolveMetric(facts, "sharesDiluted"));
+  const sharesDilutedAll = resolveMetric(facts, "sharesDiluted");
+  const sharesDiluted  = validateSharesDiluted(ticker, sharesDilutedAll);
   // D&A for EBITDA derivation — lives in the cash flow section but we need it here
   const dna            = resolveMetric(facts, "depreciationAndAmortization");
 
@@ -308,7 +321,7 @@ function buildIncomeRows(
     });
   }
 
-  return rows;
+  return { rows, preserveShares: sharesPreservePeriods(periods, sharesDilutedAll.keys()) };
 }
 
 function buildBalanceRows(
@@ -430,7 +443,16 @@ function buildCashFlowRows(
 // Upsert helpers
 // ---------------------------------------------------------------------------
 
-async function upsertIncomeRows(rows: IncomeRow[]): Promise<void> {
+async function upsertIncomeRows(allRows: IncomeRow[], preserveShares: Set<string> = new Set()): Promise<void> {
+  // Rows outside the shares-validation window keep their stored shares_diluted on conflict
+  // (a brand-new row still inserts with the incoming value, i.e. null — unchanged behavior).
+  const normal = allRows.filter((r) => !preserveShares.has(r.periodEnd));
+  const keep   = allRows.filter((r) => preserveShares.has(r.periodEnd));
+  await upsertIncomeGroup(normal, false);
+  await upsertIncomeGroup(keep, true);
+}
+
+async function upsertIncomeGroup(rows: IncomeRow[], keepStoredShares: boolean): Promise<void> {
   if (rows.length === 0) return;
   for (let i = 0; i < rows.length; i += 200) {
     await db
@@ -453,7 +475,9 @@ async function upsertIncomeRows(rows: IncomeRow[]): Promise<void> {
           interestExpense: rawSql`EXCLUDED.interest_expense`,
           netIncome:       rawSql`EXCLUDED.net_income`,
           epsDiluted:      rawSql`EXCLUDED.eps_diluted`,
-          sharesDiluted:   rawSql`EXCLUDED.shares_diluted`,
+          sharesDiluted:   keepStoredShares
+            ? rawSql`${incomeStatements.sharesDiluted}`
+            : rawSql`EXCLUDED.shares_diluted`,
           fetchedAt:       rawSql`EXCLUDED.fetched_at`,
         },
       });
@@ -514,6 +538,123 @@ async function upsertCashFlowRows(rows: CashFlowRow[]): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Dry-run preview — what an upsert would change, and the resulting TTM metrics
+// ---------------------------------------------------------------------------
+
+type MetricSnap = {
+  latestIncomePeriod: string | null;
+  ttmPeriods: string[];          // the 4 income period_ends the current TTM window sums
+  sharesOutstanding: number | null;
+  marketCap: number | null;
+  pe_ttm: number | null;
+  gross_margin: number | null;
+  operating_margin: number | null;
+  revenue_growth_yoy: number | null;
+  netIncomeTtm: number | null;
+};
+type Preview = {
+  ticker: string;
+  newRows: { income: number; balance: number; cashFlow: number };
+  changedRows: { income: number; balance: number; cashFlow: number };
+  changedFields: Record<string, number>;
+  before: MetricSnap;
+  after: MetricSnap;
+};
+const previews: Preview[] = [];
+
+const prefix = (p: string, o: Record<string, number>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [p + k, v]));
+const sameNum = (a: unknown, b: unknown) => (a == null && b == null) || (a != null && b != null && Number(a) === Number(b));
+
+function diffRows<T extends { periodEnd: string }>(dbRows: T[], newRows: T[], fields: (keyof T)[]) {
+  const dbByPe = new Map(dbRows.map((r) => [r.periodEnd, r]));
+  let added = 0, changed = 0;
+  const changedFields: Record<string, number> = {};
+  for (const n of newRows) {
+    const o = dbByPe.get(n.periodEnd);
+    if (!o) { added++; continue; }
+    const diff = fields.filter((f) => !sameNum(o[f], n[f]));
+    if (diff.length) { changed++; for (const f of diff) changedFields[`${String(f)}${o[f] == null ? "(was null)" : n[f] == null ? "(→null)" : ""}`] = (changedFields[`${String(f)}${o[f] == null ? "(was null)" : n[f] == null ? "(→null)" : ""}`] ?? 0) + 1; }
+  }
+  return { added, changed, changedFields };
+}
+
+// Upsert semantics: new rows overwrite same-period rows, nothing is ever deleted.
+function mergeUpsert<T extends { periodEnd: string }>(dbRows: T[], newRows: T[]): T[] {
+  const m = new Map(dbRows.map((r) => [r.periodEnd, r]));
+  for (const n of newRows) m.set(n.periodEnd, { ...m.get(n.periodEnd), ...n } as T);
+  return [...m.values()].sort((a, b) => b.periodEnd.localeCompare(a.periodEnd));
+}
+
+// Mirrors compute-scores.ts's sharesOutstanding sync (cover ≤200d, diluted ≤450d,
+// 0.2–5x cross-check, ≥1M floor, 0.1–10x relative guard vs the current value).
+function simulateShares(bs: BalanceRow[], inc: IncomeRow[], current: number | null): number | null {
+  const day = (d: string) => (Date.now() - new Date(d).getTime()) / 86_400_000;
+  const cover = bs.find((r) => r.sharesOutstandingCover != null && r.sharesOutstandingCover > 0 && day(r.periodEnd) <= 200)?.sharesOutstandingCover ?? null;
+  const diluted = inc.find((r) => r.sharesDiluted != null && r.sharesDiluted > 0 && day(r.periodEnd) <= 450)?.sharesDiluted ?? null;
+  const cand = cover != null && diluted != null
+    ? (cover >= diluted * 0.2 && cover <= diluted * 5 ? cover : diluted)
+    : cover ?? diluted;
+  if (cand == null || cand < 1_000_000) return current;
+  if (current != null && (cand < current * 0.1 || cand > current * 10)) return current;
+  return cand;
+}
+
+async function previewTicker(ticker: string, incNewRaw: IncomeRow[], bsNew: BalanceRow[], cfNew: CashFlowRow[], preserveShares: Set<string>): Promise<Preview> {
+  const [incDb, bsDb, cfDb, priceRow, secRow] = await Promise.all([
+    db.select().from(incomeStatements).where(and(eq(incomeStatements.ticker, ticker), eq(incomeStatements.periodType, "quarterly"))).orderBy(desc(incomeStatements.periodEnd)),
+    db.select().from(balanceSheets).where(and(eq(balanceSheets.ticker, ticker), eq(balanceSheets.periodType, "quarterly"))).orderBy(desc(balanceSheets.periodEnd)),
+    db.select().from(cashFlows).where(and(eq(cashFlows.ticker, ticker), eq(cashFlows.periodType, "quarterly"))).orderBy(desc(cashFlows.periodEnd)),
+    db.select({ close: prices.close }).from(prices).where(eq(prices.ticker, ticker)).orderBy(desc(prices.date)).limit(1),
+    db.select({ shares: securities.sharesOutstanding }).from(securities).where(eq(securities.ticker, ticker)).limit(1),
+  ]);
+  type Sel<T> = T & { periodEnd: string };
+  const inc0 = incDb as Sel<IncomeRow>[], bs0 = bsDb as Sel<BalanceRow>[], cf0 = cfDb as Sel<CashFlowRow>[];
+  // Model upsertIncomeRows exactly: preserved periods keep the stored shares_diluted on conflict.
+  const incDbByPe = new Map(inc0.map((r) => [r.periodEnd, r]));
+  const incNew = incNewRaw.map((r) =>
+    preserveShares.has(r.periodEnd) && incDbByPe.has(r.periodEnd)
+      ? { ...r, sharesDiluted: incDbByPe.get(r.periodEnd)!.sharesDiluted }
+      : r);
+  const inc1 = mergeUpsert(inc0, incNew as Sel<IncomeRow>[]);
+  const bs1 = mergeUpsert(bs0, bsNew as Sel<BalanceRow>[]);
+  const cf1 = mergeUpsert(cf0, cfNew as Sel<CashFlowRow>[]);
+  const price = priceRow[0]?.close ?? null;
+  const curShares = secRow[0]?.shares ?? null;
+
+  const snap = (inc: Sel<IncomeRow>[], bs: Sel<BalanceRow>[], cf: Sel<CashFlowRow>[], shares: number | null): MetricSnap => {
+    const ttm = buildTtmMetrics(ticker, inc.slice(0, 16) as never, bs as never, cf as never, price, shares);
+    const m = computeRawMetrics(ttm, []);
+    return {
+      latestIncomePeriod: inc[0]?.periodEnd ?? null,
+      ttmPeriods: inc.slice(0, 4).map((r) => r.periodEnd),
+      sharesOutstanding: shares,
+      marketCap: ttm.marketCap,
+      pe_ttm: m.pe_ttm,
+      gross_margin: m.gross_margin,
+      operating_margin: m.operating_margin,
+      revenue_growth_yoy: m.revenue_growth_yoy,
+      netIncomeTtm: ttm.current.netIncome,
+    };
+  };
+
+  const incFields: (keyof IncomeRow)[] = ["revenue", "costOfRevenue", "grossProfit", "operatingIncome", "ebitda", "interestExpense", "netIncome", "epsDiluted", "sharesDiluted"];
+  const bsFields: (keyof BalanceRow)[] = ["totalAssets", "currentAssets", "cashAndEquivalents", "totalLiabilities", "currentLiabilities", "totalDebt", "longTermDebt", "totalEquity", "tangibleBookValue", "goodwillAndIntangibles", "sharesOutstandingCover"];
+  const cfFields: (keyof CashFlowRow)[] = ["operatingCashFlow", "capitalExpenditures", "freeCashFlow", "dividendsPaid"];
+  const di = diffRows(inc0, incNew as Sel<IncomeRow>[], incFields);
+  const db_ = diffRows(bs0, bsNew as Sel<BalanceRow>[], bsFields);
+  const dc = diffRows(cf0, cfNew as Sel<CashFlowRow>[], cfFields);
+
+  return {
+    ticker,
+    newRows: { income: di.added, balance: db_.added, cashFlow: dc.added },
+    changedRows: { income: di.changed, balance: db_.changed, cashFlow: dc.changed },
+    changedFields: { ...prefix("is.", di.changedFields), ...prefix("bs.", db_.changedFields), ...prefix("cf.", dc.changedFields) },
+    before: snap(inc0, bs0, cf0, curShares),
+    after: snap(inc1, bs1, cf1, simulateShares(bs1, inc1, curShares)),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Per-ticker ingestion
 // ---------------------------------------------------------------------------
 
@@ -523,7 +664,7 @@ async function ingestTicker(
 ): Promise<"ok" | "no-data" | "error"> {
   let facts: CompanyFacts | null = null;
   try {
-    facts = await fetchCompanyFacts(cik);
+    facts = await loadCompanyFacts(cik);
   } catch (err) {
     console.error(`  [error] ${ticker}: ${(err as Error).message}`);
     return "error";
@@ -546,7 +687,7 @@ async function ingestTicker(
 
   const fetchedAt = new Date();
 
-  const incomeRows   = buildIncomeRows(ticker, facts, fetchedAt);
+  const { rows: incomeRows, preserveShares } = buildIncomeRows(ticker, facts, fetchedAt);
   const balanceRows  = buildBalanceRows(ticker, facts, fetchedAt);
   const cashFlowRows = buildCashFlowRows(ticker, facts, fetchedAt);
 
@@ -555,9 +696,19 @@ async function ingestTicker(
     return "no-data";
   }
 
+  if (dryRun) {
+    try {
+      previews.push(await previewTicker(ticker, incomeRows, balanceRows, cashFlowRows, preserveShares));
+    } catch (err) {
+      console.error(`  [preview-error] ${ticker}: ${(err as Error).message?.slice(0, 120)}`);
+      return "error";
+    }
+    return "ok";
+  }
+
   try {
     await Promise.all([
-      upsertIncomeRows(incomeRows),
+      upsertIncomeRows(incomeRows, preserveShares),
       upsertBalanceRows(balanceRows),
       upsertCashFlowRows(cashFlowRows),
     ]);
@@ -577,6 +728,11 @@ async function main() {
   console.log("seed-fundamentals: EDGAR quarterly ingestion");
   if (force) console.log("  --force: re-fetching all tickers regardless of freshness");
   if (singleTicker) console.log(`  --ticker: processing only ${singleTicker}`);
+
+  if (dryRun) {
+    console.log("  --dry-run: no writes; session set read-only");
+    await sql`SET default_transaction_read_only = on`;
+  }
 
   if (!acquireLock()) process.exit(1);
 
@@ -652,8 +808,15 @@ async function main() {
       `\nDone. ok: ${ok} | no-data: ${noData} | errors: ${errors}` +
         `${errors > 0 ? " — re-run to retry errors" : ""}`,
     );
+    if (dryRun) {
+      if (dryRunOut) writeFileSync(dryRunOut, JSON.stringify(previews, null, 1));
+      const changedTickers = previews.filter((p) => p.newRows.income + p.newRows.balance + p.newRows.cashFlow + p.changedRows.income + p.changedRows.balance + p.changedRows.cashFlow > 0);
+      console.log(`Dry run: ${changedTickers.length}/${previews.length} tickers would change${dryRunOut ? ` — details in ${dryRunOut}` : ""}. Nothing was written.`);
+    }
   } finally {
     releaseLock();
+    // Don't leave the read-only flag on a pooled server connection for the next client.
+    if (dryRun) await sql`RESET default_transaction_read_only`.catch(() => {});
   }
 }
 

@@ -11,7 +11,8 @@
     "db:migrate": "drizzle-kit migrate",
     "seed:universe": "tsx scripts/seed-universe.ts",
     "seed:fundamentals": "tsx scripts/seed-fundamentals.ts",
-    "compute:scores": "tsx scripts/compute-scores.ts"
+    "compute:scores": "tsx scripts/compute-scores.ts",
+    "test": "node --import tsx --test \"tests/**/*.test.ts\""
   },
   "dependencies": {
     "@vercel/analytics": "^2.0.1",
