@@ -29,11 +29,11 @@ on:
 
 concurrency:
   # Same group as compute-scores.yml, so a fundamentals write never overlaps scoring.
-  # cancel-in-progress: false queues instead of cancelling the running job. GitHub keeps at
-  # most one *pending* run per group, so a newer queued run replaces an older queued one —
-  # harmless here, because the next run resumes from the stored cursor.
+  # cancel-in-progress: false never cancels the active run; queue: max keeps every waiting
+  # run (FIFO) instead of letting a newer queued run replace an older one.
   group: compute-scores
   cancel-in-progress: false
+  queue: max
 
 jobs:
   refresh-fundamentals:

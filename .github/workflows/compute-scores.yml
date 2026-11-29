@@ -15,8 +15,12 @@ on:
 concurrency:
   # scripts/lock.ts's file lock doesn't help here — each run gets a fresh VM/filesystem.
   # This is the real guard against an overlapping manual + scheduled run.
+  # Shared with refresh-fundamentals.yml. queue: max keeps every waiting run in FIFO order
+  # (instead of the default single pending slot, where a newer run replaces a queued one);
+  # cancel-in-progress: false keeps the active run from being cancelled.
   group: compute-scores
   cancel-in-progress: false
+  queue: max
 
 jobs:
   compute-scores:
