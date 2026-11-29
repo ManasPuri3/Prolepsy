@@ -476,6 +476,27 @@ that day — no factor_scores row, no price snapshot row — so it keeps its las
 day's values rather than being overwritten with nulls.
 ```
 
+### Weekly Fundamentals Refresh — `scripts/refresh-fundamentals.ts`
+
+Runs Saturdays via `.github/workflows/refresh-fundamentals.yml` (also manual dispatch, which
+defaults to a dry run). It shares the `compute-scores` concurrency group, so it never writes
+while scoring runs. It does not recompute scores; the next daily run reads the new rows.
+
+```
+1. Scan every EDGAR daily master index published since fundamentals_refresh_state's cursor;
+   record 10-K/10-Q filings (incl. /A amendments) from active universe CIKs in
+   fundamentals_filings as 'pending'. Each date's rows + the cursor commit in one
+   transaction, so a skipped week or a crash resumes from the last complete date.
+2. For each pending filing: fetch Company Facts. If its accession is there, re-run the
+   shared importer (src/lib/ingestion/fundamentals-import.ts — same code as
+   seed-fundamentals.ts) for every ticker on that CIK → 'imported'. If not yet there
+   (Company Facts lags), stay 'pending'; 'expired' after 30 days. Fetch/write errors count
+   an attempt → 'failed' after 5; rerun with --retry-failed.
+```
+
+Flags: `--dry-run` (read-only session, writes nothing), `--since=YYYY-MM-DD` (rescan),
+`--retry-failed`. Needs `DATABASE_URL` and `EDGAR_USER_AGENT` (both as Actions secrets).
+
 ---
 
 ## Rule-Based Valuation Narrative

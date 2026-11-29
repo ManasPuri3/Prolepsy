@@ -11,6 +11,7 @@ import {
   jsonb,
   primaryKey,
   index,
+  text,
 } from "drizzle-orm/pg-core";
 
 // ---------------------------------------------------------------------------
@@ -239,5 +240,42 @@ export const factorScores = pgTable(
     // Screener: "all companies with value score > 60 as of today"
     // → WHERE computed_date = '2026-06-24' AND factor = 'value' AND score > 60
     index("fs_date_factor_idx").on(t.computedDate, t.factor),
+  ]
+);
+
+// ---------------------------------------------------------------------------
+// Weekly incremental fundamentals refresh state (scripts/refresh-fundamentals.ts)
+//
+// fundamentals_refresh_state: one row — the last EDGAR daily-index date whose filings
+// were fully recorded below. The next run resumes from the day after.
+// fundamentals_filings: 10-K/10-Q filings (incl. amendments) seen in those indexes for
+// universe companies. 'pending' until the filing shows up in Company Facts and the
+// importer has re-run for that company; then 'imported'. 'failed' after repeated
+// fetch/write errors; 'expired' if Company Facts never picks it up.
+// ---------------------------------------------------------------------------
+
+export const fundamentalsRefreshState = pgTable("fundamentals_refresh_state", {
+  id: smallint("id").primaryKey().default(1),
+  lastScannedIndexDate: date("last_scanned_index_date").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const fundamentalsFilings = pgTable(
+  "fundamentals_filings",
+  {
+    accession: varchar("accession", { length: 25 }).notNull(),
+    cik: varchar("cik", { length: 20 }).notNull(),
+    form: varchar("form", { length: 20 }).notNull(),
+    filedDate: date("filed_date").notNull(),
+    // 'pending' | 'imported' | 'failed' | 'expired'
+    status: varchar("status", { length: 10 }).notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    lastError: text("last_error"),
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.accession, t.cik] }),
+    index("ff_status_idx").on(t.status),
   ]
 );

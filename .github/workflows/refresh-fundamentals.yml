@@ -1,0 +1,67 @@
+name: Weekly fundamentals refresh
+
+# Runs scripts/refresh-fundamentals.ts: scans EDGAR's daily filing indexes since the last
+# run and re-imports fundamentals for companies with new 10-K/10-Q filings (incl.
+# amendments). Progress (last scanned index, pending filings) is stored in the database,
+# so a skipped or failed week is caught up by the next run. Scores are not recomputed
+# here — the daily compute-scores run picks up the refreshed rows.
+
+on:
+  schedule:
+    # Saturdays 12:00 UTC — away from the nightly compute-scores window. GitHub may start
+    # scheduled runs late; the shared concurrency group below keeps them from overlapping.
+    - cron: "0 12 * * 6"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: scan and preview only, write nothing"
+        type: boolean
+        default: true
+      since:
+        description: "Optional: rescan daily indexes from this date (YYYY-MM-DD)"
+        type: string
+        required: false
+        default: ""
+      retry_failed:
+        description: "Requeue filings that hit the retry limit"
+        type: boolean
+        default: false
+
+concurrency:
+  # Same group as compute-scores.yml, so a fundamentals write never overlaps scoring.
+  # cancel-in-progress: false queues instead of cancelling the running job. GitHub keeps at
+  # most one *pending* run per group, so a newer queued run replaces an older queued one —
+  # harmless here, because the next run resumes from the stored cursor.
+  group: compute-scores
+  cancel-in-progress: false
+
+jobs:
+  refresh-fundamentals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - run: npm ci
+
+      - name: Refresh fundamentals
+        run: |
+          set -euo pipefail
+          FLAGS=()
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            [ "${{ inputs.dry_run }}" = "true" ] && FLAGS+=(--dry-run)
+            [ "${{ inputs.retry_failed }}" = "true" ] && FLAGS+=(--retry-failed)
+            if [ -n "$SINCE" ]; then
+              [[ "$SINCE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "since must be YYYY-MM-DD"; exit 1; }
+              FLAGS+=("--since=$SINCE")
+            fi
+          fi
+          npx tsx scripts/refresh-fundamentals.ts "${FLAGS[@]}"
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EDGAR_USER_AGENT: ${{ secrets.EDGAR_USER_AGENT }}
+          SINCE: ${{ inputs.since }}

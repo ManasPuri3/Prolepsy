@@ -22,6 +22,13 @@
       "when": 1784085977529,
       "tag": "0002_bouncy_lorna_dane",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795922037805,
+      "tag": "0003_weekly_fundamentals_refresh",
+      "breakpoints": true
     }
   ]
 }

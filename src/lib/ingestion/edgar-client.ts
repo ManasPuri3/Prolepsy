@@ -434,6 +434,71 @@ export async function fetchCompanyFacts(
   return res.json() as Promise<CompanyFacts>;
 }
 
+// ---------------------------------------------------------------------------
+// Strict fetches for the incremental refresh (scripts/refresh-fundamentals.ts)
+//
+// Unlike fetchCompanyFacts above, these distinguish "doesn't exist" (404 → null) from
+// "couldn't fetch" (throws after retries), so a transient SEC error leaves a filing
+// pending for the next run instead of looking like a company with no data.
+// ---------------------------------------------------------------------------
+
+const EDGAR_ARCHIVES = "https://www.sec.gov/Archives/edgar";
+const EDGAR_RETRIES = 3;
+
+async function edgarGet(url: string, accept: string): Promise<Response | null> {
+  let lastError = "";
+  for (let attempt = 0; attempt <= EDGAR_RETRIES; attempt++) {
+    await sleep(attempt === 0 ? EDGAR_DELAY_MS : 1000 * 2 ** attempt);
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: accept } });
+    } catch (err) {
+      lastError = `network error: ${(err as Error).message}`;
+      continue;
+    }
+    if (res.status === 404) return null;
+    if (res.ok) return res;
+    lastError = `HTTP ${res.status}`;
+    if (res.status !== 429 && res.status < 500) break; // not retryable
+  }
+  throw new Error(`EDGAR ${lastError} for ${url}`);
+}
+
+/** Company facts JSON; null when EDGAR has none for this CIK (404). Throws on fetch failure. */
+export async function fetchCompanyFactsStrict(cik: string): Promise<CompanyFacts | null> {
+  const res = await edgarGet(`${EDGAR_BASE}/${formatCik(cik)}.json`, "application/json");
+  return res ? ((await res.json()) as CompanyFacts) : null;
+}
+
+/** File names in a daily-index quarter directory; null if that quarter has no directory yet. */
+export async function fetchDailyIndexListing(year: number, quarter: number): Promise<string[] | null> {
+  const res = await edgarGet(`${EDGAR_ARCHIVES}/daily-index/${year}/QTR${quarter}/index.json`, "application/json");
+  if (!res) return null;
+  const body = (await res.json()) as { directory?: { item?: { name?: string }[] } };
+  return (body.directory?.item ?? []).map((i) => i.name ?? "").filter(Boolean);
+}
+
+/** One day's master index (pipe-delimited); null if no index exists for that date. */
+export async function fetchMasterIndex(date: string): Promise<string | null> {
+  const [y, m, d] = date.split("-");
+  const quarter = Math.ceil(Number(m) / 3);
+  const res = await edgarGet(`${EDGAR_ARCHIVES}/daily-index/${y}/QTR${quarter}/master.${y}${m}${d}.idx`, "text/plain");
+  return res ? res.text() : null;
+}
+
+/** Every accession number that contributed at least one fact to this companyfacts document. */
+export function companyFactsAccessions(facts: CompanyFacts): Set<string> {
+  const out = new Set<string>();
+  for (const taxonomy of Object.values(facts.facts ?? {})) {
+    for (const concept of Object.values(taxonomy ?? {})) {
+      for (const unitFacts of Object.values(concept.units ?? {})) {
+        for (const f of unitFacts) if (f.accn) out.add(f.accn);
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Resolve a metric and return both the period data and which XBRL concept
  * was actually used. Useful for auditing priority-list fallbacks.
