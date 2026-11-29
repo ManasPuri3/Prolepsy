@@ -490,8 +490,9 @@ while scoring runs. It does not recompute scores; the next daily run reads the n
 2. For each pending filing: fetch Company Facts. If its accession is there, re-run the
    shared importer (src/lib/ingestion/fundamentals-import.ts — same code as
    seed-fundamentals.ts) for every ticker on that CIK → 'imported'. If not yet there
-   (Company Facts lags), stay 'pending'; 'expired' after 30 days. Fetch/write errors count
-   an attempt → 'failed' after 5; rerun with --retry-failed.
+   (Company Facts lags — months for some filers), stay 'pending'; 'expired' after 180 days
+   for an original 10-K/10-Q, 30 days for an amendment. Fetch/write errors count an
+   attempt → 'failed' after 5; rerun with --retry-failed.
 ```
 
 Flags: `--dry-run` (read-only session, writes nothing), `--since=YYYY-MM-DD` (rescan),

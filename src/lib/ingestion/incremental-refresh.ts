@@ -7,7 +7,8 @@
 //   2. Import: for every pending filing, fetch the company's Company Facts. A filing whose
 //      accession already appears there is imported by re-running the existing importer for
 //      every ticker on that CIK; one that doesn't appear yet stays pending (Company Facts can
-//      lag the filing) and expires only after `expireAfterDays`. Fetch/write errors count an
+//      lag the filing — by months for some filers) and expires only after `expireAfterDays`
+//      (amendments) or `originalExpireAfterDays` (original 10-K/10-Q). Fetch/write errors count an
 //      attempt; after `maxAttempts` the filing is marked failed and reported every run.
 //
 // scripts/refresh-fundamentals.ts wires in the real EDGAR client, Postgres store and importer;
@@ -51,12 +52,19 @@ export type RefreshOptions = {
   bootstrapSince: () => Promise<string>; // first-ever run: where to start
   retryFailed?: boolean;
   maxAttempts?: number;
-  expireAfterDays?: number;
+  expireAfterDays?: number;          // amendments (/A)
+  originalExpireAfterDays?: number;  // original 10-K/10-Q
   log?: (line: string) => void;
 };
 
 export const DEFAULT_MAX_ATTEMPTS = 5;      // weekly runs → ~5 weeks of retries
-export const DEFAULT_EXPIRE_AFTER_DAYS = 30; // Company Facts normally catches up within a day or two
+// Amendments often carry no XBRL financials at all (e.g. a Part III-only 10-K/A), so one that
+// never shows up in Company Facts is dropped after a month. Original 10-K/10-Q filings always
+// carry financials; when they are missing it is Company Facts lagging — observed at 3–4 months
+// for some utilities/REITs in 2026 — so they are kept much longer.
+export const DEFAULT_EXPIRE_AFTER_DAYS = 30;
+export const DEFAULT_ORIGINAL_EXPIRE_AFTER_DAYS = 180;
+const isAmendment = (form: string) => form.endsWith("/A");
 
 type Item = IndexFiling & { tickers: string[] };
 export type RefreshReport = {
@@ -83,6 +91,8 @@ export async function runIncrementalRefresh(
   const log = opts.log ?? (() => {});
   const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const expireAfterDays = opts.expireAfterDays ?? DEFAULT_EXPIRE_AFTER_DAYS;
+  const originalExpireAfterDays = opts.originalExpireAfterDays ?? DEFAULT_ORIGINAL_EXPIRE_AFTER_DAYS;
+  const limitFor = (f: IndexFiling) => (isAmendment(f.form) ? expireAfterDays : originalExpireAfterDays);
   const tickersOf = (cik: string) => opts.universe.get(cik) ?? [];
 
   const report: RefreshReport = {
@@ -172,13 +182,18 @@ export async function runIncrementalRefresh(
     const expire: StoredFiling[] = [];
     for (const f of notYet) {
       const ageDays = daysBetween(f.filedDate, opts.today);
-      if (ageDays > expireAfterDays) expire.push(f);
+      if (ageDays > limitFor(f)) expire.push(f);
       else report.waiting.push({ ...strip(f), tickers, ageDays });
     }
-    if (expire.length > 0) {
-      const reason = `still not in Company Facts after ${expireAfterDays} days (no XBRL financial data, e.g. a Part III-only 10-K/A)`;
-      await store.resolve(cik, expire.map((f) => f.accession), "expired", reason);
-      report.expired.push(...expire.map((f) => ({ ...strip(f), tickers, reason })));
+    for (const [group, reason] of [
+      [expire.filter((f) => isAmendment(f.form)),
+        `still not in Company Facts after ${expireAfterDays} days (amendment with no XBRL financial data, e.g. Part III only)`],
+      [expire.filter((f) => !isAmendment(f.form)),
+        `still not in Company Facts after ${originalExpireAfterDays} days`],
+    ] as const) {
+      if (group.length === 0) continue;
+      await store.resolve(cik, group.map((f) => f.accession), "expired", reason);
+      report.expired.push(...group.map((f) => ({ ...strip(f), tickers, reason })));
     }
   }
 

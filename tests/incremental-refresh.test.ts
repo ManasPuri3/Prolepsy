@@ -281,3 +281,32 @@ test("dry run walks the same path but leaves the underlying store untouched", as
   const after = JSON.stringify([await store.getCursor(), await store.listByStatus(["pending", "imported", "failed", "expired"])]);
   assert.equal(after, before);
 });
+
+test("an original 10-Q lagging Company Facts by months is tracked from a --since rescan until it lands", async () => {
+  const { edgar, importer, run } = harness();
+  // Like XOM: 10-Q filed 2026-08-03, still absent from Company Facts in late November.
+  edgar.indexes.set("2026-08-03", [{ cik: "320193", form: "10-Q", filed: "2026-08-03", accession: acc(7) }]);
+  edgar.indexes.set("2026-11-27", []);
+  edgar.facts.set("320193", []);
+  const r1 = await run("2026-11-29", { since: "2026-07-01" });
+  assert.equal(r1.scan.datesScanned, 2);
+  assert.deepEqual(r1.waiting.map((f) => [f.accession, f.ageDays]), [[acc(7), 118]]); // not expired at 30 days
+  assert.deepEqual(r1.expired, []);
+
+  edgar.facts.set("320193", [acc(7)]); // SEC catches up weeks later
+  const r2 = await run("2026-12-19");
+  assert.deepEqual(r2.imported.map((f) => f.accession), [acc(7)]);
+  assert.deepEqual(importer.calls, ["AAPL"]);
+});
+
+test("an original filing that never reaches Company Facts expires after 180 days", async () => {
+  const { edgar, store, run } = harness();
+  edgar.indexes.set("2026-08-03", [{ cik: "789019", form: "10-Q", filed: "2026-08-03", accession: acc(8) }]);
+  edgar.facts.set("789019", []);
+  await run("2026-08-08", { since: "2026-08-01" });
+  assert.equal((await run("2027-01-30")).expired.length, 0);   // day 180: still pending
+  const r = await run("2027-01-31");                           // day 181
+  assert.deepEqual(r.expired.map((f) => f.accession), [acc(8)]);
+  assert.match(r.expired[0].reason, /after 180 days/);
+  assert.deepEqual(await store.listByStatus(["pending"]), []);
+});
